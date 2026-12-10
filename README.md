@@ -6,8 +6,8 @@ A real-time banking **fraud rule engine** served over HTTP. A grader streams sim
 decision (`APPROVE` / `HOLD` / `DECLINE`), reason codes, matched rules, the facts it used and any account action —
 and every answer is diffed field by field against a reference implementation.
 
-* Public URL: `https://<set-after-deploy>.onrender.com`  
-* Deployed commit: `<set-after-deploy>`
+* Public URL: https://apex-zero.onrender.com  
+* Deployed commit: `ced2d2d` (README-only commits may follow; the running code is unchanged)
 
 ---
 
