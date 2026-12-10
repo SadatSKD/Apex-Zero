@@ -29,6 +29,7 @@ if os.path.exists(_env):
 
 # Imports that read env vars at import time must come *after* the loader above.
 import core  # noqa: E402
+import validate  # noqa: E402
 from validate import VErr  # noqa: E402
 
 
@@ -48,10 +49,27 @@ def _bad_const(x):
 
 async def decide(request):
     """POST /decide: parse the raw body, delegate to core.handle, map errors."""
-    raw = await request.body()
+    # Size limit first: refuse on the declared length, then enforce it while streaming so an
+    # unbounded or lying sender is cut off before the body is ever held in memory.
+    limit = validate.MAX_BODY_BYTES
+    try:
+        declared = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        declared = 0
+    if declared > limit:
+        return JSONResponse({"error": "PAYLOAD_TOO_LARGE"}, status_code=413)
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            return JSONResponse({"error": "PAYLOAD_TOO_LARGE"}, status_code=413)
+        chunks.append(chunk)
+    raw = b"".join(chunks)
     try:
         # Parse the *bytes* ourselves so we fully control every failure mode.
         obj = json.loads(raw, parse_constant=_bad_const)
+        # A lone surrogate ("\ud800") parses but can never be stored or echoed as UTF-8: not valid text.
+        json.dumps(obj, ensure_ascii=False).encode("utf-8")
     except Exception:
         return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
     try:

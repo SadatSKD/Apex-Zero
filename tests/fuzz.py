@@ -47,7 +47,8 @@ def rnd_rules(r):
 def ts(sec):
     """Timestamp helper: 22:30 plus `sec` seconds, wrapping past midnight."""
     h, rem = divmod(22 * 3600 + 1800 + sec, 3600)
-    return f"2026-12-10T{h % 24:02d}:{rem // 60:02d}:{rem % 60:02d}+06:00"
+    day = 10 + h // 24                       # roll the date past midnight: a night ends AFTER it starts
+    return f"2026-12-{day:02d}T{h % 24:02d}:{rem // 60:02d}:{rem % 60:02d}+06:00"
 
 async def night(c, seed):
     """Generate and replay one random night; returns the number of deliveries."""

@@ -5,8 +5,27 @@ turns that into an HTTP error response. The order of checks is part of the
 contract (e.g. MALFORMED_JSON before UNKNOWN_TYPE, MISSING_FIELD before
 INVALID_FIELD).
 """
+import os
 import re
 import datetime
+
+# ---------------------------------------------------------------- resource limits
+# Generous for any real night (a night has tens of events and a ruleset of a handful of ~400-char rules),
+# tight enough that a hostile or broken sender cannot exhaust memory or freeze the single event loop.
+# Each can be raised from the environment without a code change.
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+MAX_BODY_BYTES = _env_int("MAX_BODY_BYTES", 1 << 20)     # one request body
+MAX_SEQ = _env_int("MAX_SEQ", 20000)                      # highest accepted seq (a night is N ~ tens)
+MAX_INT = 2 ** 63 - 1                                      # "may exceed 32 bits" - 64-bit is the ceiling
+MAX_RULES = _env_int("MAX_RULES", 500)                     # rules per ruleset
+MAX_RULE_TEXT = _env_int("MAX_RULE_TEXT", 5000)            # characters per rule text
+MAX_ACCOUNTS = _env_int("MAX_ACCOUNTS", 5000)              # accounts per night
 
 # All recognised event types.
 TYPES = {
@@ -74,6 +93,8 @@ def v_int(d, k, minimum=None):
     if type(v) is not int:
         _invalid()
     if minimum is not None and v < minimum:
+        _invalid()
+    if abs(v) > MAX_INT:                       # not representable as a 64-bit integer: an impossible value
         _invalid()
     return v
 
@@ -180,7 +201,7 @@ def v_ruleset(rs):
     v_enum(default, "decision", DECISIONS)
     v_enum(default, "reason", REASONS)
     rules = need(rs, "rules")
-    if not isinstance(rules, list):
+    if not isinstance(rules, list) or len(rules) > MAX_RULES:
         _invalid()
     for r in rules:
         if not isinstance(r, dict):
@@ -188,7 +209,8 @@ def v_ruleset(rs):
         v_str(r, "id")
         v_int(r, "priority")
         v_bool(r, "enabled")
-        v_str(r, "text")
+        if len(v_str(r, "text")) > MAX_RULE_TEXT:
+            _invalid()
 
 
 def validate_envelope(o):
@@ -201,7 +223,11 @@ def validate_envelope(o):
         # A JSON array/number/string is structurally not an event.
         raise VErr(400, "MALFORMED_JSON")
     sid = v_str(o, "session_id")
+    if sid == "" or len(sid) > 256:
+        _invalid()
     seq = v_int(o, "seq", 1)
+    if seq > MAX_SEQ:                          # also keeps one stray huge seq from jumping a whole night
+        _invalid()
     typ = need(o, "type")
     if not isinstance(typ, str):
         _invalid()
@@ -216,19 +242,26 @@ def validate_fields(o, typ, session):
     """Type-specific validation. `session` may be None for SESSION_START."""
     if typ == "SESSION_START":
         cfg = v_obj(o, "config")
-        v_ts(cfg, "night_start")
-        v_ts(cfg, "night_end")
+        t0 = v_ts(cfg, "night_start")[0]
+        t1 = v_ts(cfg, "night_end")[0]
+        if t1 <= t0:                           # a night must end after it starts
+            _invalid()
         v_int(cfg, "hold_capacity_per_hour", 0)
         v_int(cfg, "gap_timeout_ms", 0)
         accts = need(cfg, "accounts")
-        if not isinstance(accts, list):
+        if not isinstance(accts, list) or len(accts) > MAX_ACCOUNTS:
             _invalid()
+        seen = set()
         for a in accts:
             if not isinstance(a, dict):
                 _invalid()
-            v_str(a, "account_id")
-            v_str(a, "customer_id")
-            v_int(a, "balance")
+            aid = v_str(a, "account_id")
+            if aid == "" or aid in seen:       # empty or repeated account id
+                _invalid()
+            seen.add(aid)
+            if v_str(a, "customer_id") == "":
+                _invalid()
+            v_int(a, "balance", 0)             # an opening balance cannot be negative
         v_ruleset(need(cfg, "rules"))
         return
     if typ == "SESSION_END":

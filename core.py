@@ -12,6 +12,7 @@ Money pipeline for an outgoing event:
   -> update balances/holds -> ledger history.
 """
 import asyncio
+import os
 import time
 import hashlib
 import json
@@ -42,7 +43,75 @@ def payload_hash(o):
     the stored response instead of failing with PAYLOAD_MISMATCH.  Any real contract field that differs
     gives a different hash and therefore 409 PAYLOAD_MISMATCH.
     """
-    return hashlib.sha1(json.dumps(canonical(o), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha1(json.dumps(canonical(o), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- resource limits for the in-memory registry
+def _env(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+MAX_SESSIONS = int(_env("MAX_SESSIONS", 2000))             # nights kept in memory at once
+MAX_TOTAL_EVENTS = int(_env("MAX_TOTAL_EVENTS", 300000))   # stored responses over all nights
+MAX_PENDING = int(_env("MAX_PENDING", 5000))               # events parked waiting for a gap, per night
+MAX_GAP_SECONDS = _env("MAX_GAP_SECONDS", 5.0)             # a hostile gap_timeout_ms must not outlast the 8 s limit
+ENDED_TTL = _env("ENDED_TTL", 3600)                        # keep a finished night (late duplicates) this long
+IDLE_TTL = _env("IDLE_TTL", 6 * 3600)                      # drop a night nobody touched for this long
+MIN_KEEP = _env("MIN_KEEP", 120)                           # never evict a night active in the last 2 minutes
+
+
+class RangeSet:
+    """Set of integers stored as half-open ranges, so giving up a huge run of seqs costs O(1) memory."""
+
+    def __init__(self):
+        self.ranges = []
+
+    def add_range(self, lo, hi):
+        if hi > lo:
+            self.ranges.append((lo, hi))
+
+    def add(self, q):
+        self.add_range(q, q + 1)
+
+    def __contains__(self, q):
+        return any(lo <= q < hi for lo, hi in self.ranges)
+
+    def __len__(self):
+        return sum(hi - lo for lo, hi in self.ranges)
+
+
+def _evictable(s):
+    """A night with nothing in flight (no parked events, no drain task) can be dropped safely."""
+    return not s.buffer and not s.busy and (s.task is None or s.task.done())
+
+
+def drop_session(sid):
+    s = SESSIONS.pop(sid, None)
+    if s is not None and s.timer is not None:
+        s.timer.cancel()
+        s.timer = None
+
+
+def make_room():
+    """Called before a NEW night is created: drop expired nights, then the least valuable ones if over capacity.
+
+    Order of preference: finished nights, then least recently active.  A night with work in flight, or one
+    active within MIN_KEEP seconds, is never evicted; if nothing can be freed the new night is refused (503).
+    """
+    now = time.monotonic()
+    for sid, s in list(SESSIONS.items()):
+        if _evictable(s) and ((s.ended_at is not None and now - s.ended_at > ENDED_TTL) or now - s.last_active > IDLE_TTL):
+            drop_session(sid)
+    while len(SESSIONS) >= MAX_SESSIONS or sum(len(x.responses) for x in SESSIONS.values()) > MAX_TOTAL_EVENTS:
+        cands = [x for x in SESSIONS.values() if _evictable(x) and now - x.last_active > MIN_KEEP]
+        if not cands:
+            raise VErr(503, "SERVER_BUSY")
+        victim = min(cands, key=lambda x: (x.ended_at is None, x.last_active))
+        jlog("session_evicted", session_id=victim.sid, ended=victim.ended_at is not None, events=len(victim.responses))
+        drop_session(victim.sid)
 
 
 class Hold:
@@ -74,7 +143,7 @@ class Session:
         self.balances = {a["account_id"]: a["balance"] for a in cfg["accounts"]}
         self.hold_cap = cfg["hold_capacity_per_hour"]
         # Gap timeout expressed in seconds (config is milliseconds).
-        self.gap = cfg["gap_timeout_ms"] / 1000.0
+        self.gap = min(cfg["gap_timeout_ms"] / 1000.0, MAX_GAP_SECONDS)
         # seq -> Hold for money currently on hold.
         self.holds = {}
         # Accounts that have been frozen by a DECLINE rule action.
@@ -94,7 +163,10 @@ class Session:
         # Ordering state.
         self.next_expected = 1
         self.buffer = {}
-        self.given_up = set()
+        self.given_up = RangeSet()
+        # Registry bookkeeping: last activity, and when SESSION_END was processed (None while the night runs).
+        self.last_active = time.monotonic()
+        self.ended_at = None
         # Compiled rules; replaced on SESSION_START / RULES_UPDATE.
         self.ruleset = Ruleset()
         # Drain/timer bookkeeping.
@@ -118,8 +190,10 @@ async def handle(obj):
     validate_fields(obj, typ, s)
     # First SESSION_START creates the session (a repeat start is just processed).
     if typ == "SESSION_START" and s is None:
+        make_room()
         s = Session(sid, obj["config"])
         SESSIONS[sid] = s
+    s.last_active = time.monotonic()
     h = payload_hash(obj)
     # --- idempotency: this seq has already been decided ---
     if seq in s.responses:
@@ -137,6 +211,8 @@ async def handle(obj):
         # Too late: the slot was already skipped or processed.
         if seq in s.given_up or seq < s.next_expected:
             raise VErr(409, "STALE_SEQ")
+        if len(s.buffer) >= MAX_PENDING:
+            raise VErr(429, "TOO_MANY_PENDING")
         ent = Entry(obj, info, h)
         s.buffer[seq] = ent
     # Each caller gets its own future; the drainer settles all of them.
@@ -256,8 +332,7 @@ def on_gap(s, ne):
         return
     lowest = min(s.buffer)
     # Mark the missing seqs as permanently skipped so late copies get STALE_SEQ.
-    for q in range(ne, lowest):
-        s.given_up.add(q)
+    s.given_up.add_range(ne, lowest)
     s.next_expected = lowest
     kick(s)
 
@@ -297,6 +372,8 @@ async def process(s, ent):
             jlog("compile_failed", session_id=s.sid, seq=seq, type=typ, error=type(e).__name__, message=str(e)[:300])
             return 422, {"error": "COMPILATION_FAILED"}
         return 200, dict(ACK)
+    if typ == "SESSION_END":
+        s.ended_at = time.monotonic()
     if typ in MONEY:
         # Money events produce a real decision and mutate the ledger.
         resp = money(s, ev, rec, seq)
