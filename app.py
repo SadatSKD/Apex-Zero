@@ -8,6 +8,7 @@ The request body is read and parsed by hand so that every malformed input maps
 to our own error codes (MALFORMED_JSON, MISSING_FIELD, ...) instead of a
 framework-generated validation response.
 """
+import contextlib
 import json
 import os
 import sys
@@ -86,8 +87,21 @@ async def decide(request):
         return JSONResponse({"error": "INTERNAL_ERROR"}, status_code=500)
 
 
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    """Boot: when STATE_DIR is set, recover the nights a previous run left in the journal before serving."""
+    state_dir = os.environ.get("STATE_DIR")
+    if state_dir:
+        try:
+            n = await core.start_persistence(state_dir)
+            print(f"[app] persistence on, restored {n} night(s) from {state_dir}", file=sys.stderr, flush=True)
+        except Exception as e:  # never refuse to start because of the state directory
+            print("[app] persistence disabled:", repr(e), file=sys.stderr, flush=True)
+    yield
+
+
 # Route table kept explicit so the public API surface is obvious at a glance.
-app = Starlette(routes=[
+app = Starlette(lifespan=lifespan, routes=[
     Route("/health", health, methods=["GET"]),
     Route("/decide", decide, methods=["POST"]),
 ])

@@ -17,3 +17,7 @@ services:
         sync: false
       - key: PYTHON_VERSION
         value: 3.12.7
+      # Journal directory: survives a process crash/restart on the same instance. NOTE: on the free plan the
+      # disk is ephemeral (wiped on spin-down/redeploy); only a paid plan + persistent disk keeps it across those.
+      - key: STATE_DIR
+        value: /tmp/apex_state

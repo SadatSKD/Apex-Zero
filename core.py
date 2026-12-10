@@ -89,6 +89,7 @@ def _evictable(s):
 
 
 def drop_session(sid):
+    JOURNAL.write({"k": "drop", "sid": sid})
     s = SESSIONS.pop(sid, None)
     if s is not None and s.timer is not None:
         s.timer.cancel()
@@ -112,6 +113,45 @@ def make_room():
         victim = min(cands, key=lambda x: (x.ended_at is None, x.last_active))
         jlog("session_evicted", session_id=victim.sid, ended=victim.ended_at is not None, events=len(victim.responses))
         drop_session(victim.sid)
+
+
+# ---------------------------------------------------------------- durability: append-only journal
+class Journal:
+    """Append-only log of everything that changed a night, replayed on boot (see recover()).
+
+    Disabled unless STATE_DIR is set.  A write failure switches journaling off instead of failing the request:
+    persistence must never be able to break answering.
+    """
+
+    def __init__(self):
+        self.path = None
+        self.f = None
+
+    def enable(self, path):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self.f = open(path, "a", encoding="utf-8")
+
+    def disable(self):
+        if self.f is not None:
+            try:
+                self.f.close()
+            except Exception:
+                pass
+        self.f = None
+
+    def write(self, rec):
+        if self.f is None:
+            return
+        try:
+            self.f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            self.f.flush()
+        except Exception as e:
+            jlog("journal_write_failed", error=type(e).__name__, message=str(e)[:200])
+            self.f = None
+
+
+JOURNAL = Journal()
 
 
 class Hold:
@@ -286,6 +326,7 @@ async def drain(s):
                 s.hashes[seq] = ent.h
                 del s.buffer[seq]
                 s.next_expected = seq + 1
+                journal_event(s, seq, ent, resp)
                 # Wake every waiter that was parked on this seq.
                 for f in ent.futs:
                     if not f.done():
@@ -333,6 +374,7 @@ def on_gap(s, ne):
     lowest = min(s.buffer)
     # Mark the missing seqs as permanently skipped so late copies get STALE_SEQ.
     s.given_up.add_range(ne, lowest)
+    JOURNAL.write({"k": "gap", "sid": s.sid, "lo": ne, "hi": lowest})
     s.next_expected = lowest
     kick(s)
 
@@ -479,3 +521,92 @@ def money(s, ev, rec, seq):
         s.holds[seq] = new_hold
         rec["decision"] = "HOLD"
     return resp
+
+
+# ------------------------------------------------------------------ journal write / recovery
+def journal_event(s, seq, ent, resp):
+    """Record one processed event with the exact response given (duplicates must replay it after a restart)."""
+    if JOURNAL.f is None:
+        return
+    rec = {"k": "ev", "sid": s.sid, "seq": seq, "ev": ent.ev, "resp": [resp[0], resp[1]]}
+    if ent.info["type"] in ("SESSION_START", "RULES_UPDATE") and resp[0] == 200:
+        # the compiled rules themselves: recovery must not depend on the LLM or its quota
+        rec["rs"] = {"default": s.ruleset.default, "rules": s.ruleset.rules}
+    JOURNAL.write(rec)
+
+
+async def recover():
+    """Rebuild every night from the journal, then compact it.  Never raises: a night that cannot be rebuilt is skipped."""
+    path = JOURNAL.path
+    if not path or not os.path.exists(path):
+        return 0
+    groups = {}                                   # sid -> its records, in order (nights are independent)
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except Exception:
+                jlog("journal_bad_line")          # a torn last line after a crash
+                continue
+            if r.get("k") == "drop":
+                groups.pop(r.get("sid"), None)
+            elif r.get("k") in ("ev", "gap"):
+                groups.setdefault(r["sid"], []).append(r)
+    JOURNAL.disable()
+    kept, n = {}, 0
+    for sid, recs in groups.items():
+        s = None
+        try:
+            for r in recs:
+                if r["k"] == "gap":
+                    if s is not None:
+                        s.given_up.add_range(r["lo"], r["hi"])
+                        s.next_expected = r["hi"]
+                    continue
+                obj = r["ev"]
+                info = validate_envelope(obj)
+                typ, seq = info["type"], info["seq"]
+                if typ == "SESSION_START" and s is None:
+                    s = Session(sid, obj["config"])
+                    SESSIONS[sid] = s
+                if s is None:
+                    continue
+                ent = Entry(obj, info, payload_hash(obj))
+                if "rs" in r:
+                    s.ruleset = Ruleset(r["rs"]["default"], r["rs"]["rules"])
+                elif typ not in ("SESSION_START", "RULES_UPDATE"):
+                    try:
+                        await process(s, ent)         # rebuilds balances, holds, freezes, history, verdict effects
+                    except Exception as e:
+                        jlog("restore_event_failed", session_id=sid, seq=seq, error=type(e).__name__, message=str(e)[:200])
+                # the response the grader actually received is what a duplicate must get back
+                s.responses[seq] = (r["resp"][0], r["resp"][1])
+                s.hashes[seq] = ent.h
+                s.next_expected = seq + 1
+            if s is not None:
+                s.last_active = time.monotonic()
+                kept[sid] = recs
+                n += 1
+        except Exception as e:
+            jlog("restore_session_failed", session_id=sid, error=type(e).__name__, message=str(e)[:200])
+            SESSIONS.pop(sid, None)
+    # compaction: rewrite the file with only the nights that were restored (atomic replace)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for recs in kept.values():
+            for r in recs:
+                f.write(json.dumps(r, separators=(",", ":")) + "\n")
+    os.replace(tmp, path)
+    JOURNAL.enable(path)
+    jlog("restored", sessions=n)
+    return n
+
+
+async def start_persistence(state_dir):
+    """Enable the journal in `state_dir` and recover whatever a previous run left there."""
+    path = os.path.join(state_dir, "journal.jsonl")
+    JOURNAL.path = path
+    n = await recover()
+    if JOURNAL.f is None:
+        JOURNAL.enable(path)
+    return n
