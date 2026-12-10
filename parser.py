@@ -582,6 +582,20 @@ def _resolve_core(a, ctx):
         sc = str_cmp(a, ctx)
         if sc:
             return leaf(f, sc[0], sc[1])
+    if has(a, r"customer(?:'s)?\s+(?:id|identifier)", r"customer\s+is\s+q\d"):
+        f = "event.customer.id"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"account\s+id", r"\baccount\s+is\s+q\d", r"debited\s+account"):
+        f = "event.account_id"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
     if has(a, r"\bagent\b"):
         f = "event.agent_id"
         if lc:
