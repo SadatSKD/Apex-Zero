@@ -1,13 +1,18 @@
+# Render blueprint for the Apex Zero service.
+# One web service, single uvicorn worker (session state is in-process memory),
+# health-checked via GET /health, and never auto-deployed.
 services:
   - type: web
     name: apex-zero
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
+    # --workers 1 is intentional: the ledger lives in one process.
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT --workers 1 --timeout-keep-alive 30
     healthCheckPath: /health
     autoDeploy: false
     envVars:
+      # Optional fallback translator key; set per-deployment, not in git.
       - key: GEMINI_API_KEY
         sync: false
       - key: PYTHON_VERSION

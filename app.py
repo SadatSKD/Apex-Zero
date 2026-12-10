@@ -1,3 +1,13 @@
+"""HTTP entry point for the Apex Zero rule engine.
+
+Starlette application exposing two routes:
+  * GET  /health  -> liveness probe used by the hosting platform
+  * POST /decide  -> validate and process one event, returning the decision (or ACK)
+
+The request body is read and parsed by hand so that every malformed input maps
+to our own error codes (MALFORMED_JSON, MISSING_FIELD, ...) instead of a
+framework-generated validation response.
+"""
 import json
 import os
 import sys
@@ -6,42 +16,59 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-# load .env for local runs (never committed)
+# --- minimal .env loader (local development only; .env is git-ignored) ------
+# We parse "KEY=VALUE" lines ourselves instead of depending on python-dotenv.
 _env = os.path.join(os.path.dirname(__file__), ".env")
 if os.path.exists(_env):
     for line in open(_env, encoding="utf-8"):
+        # Skip comments/sections; split only on the first "=" so values may contain "=".
         if "=" in line and not line.startswith("#"):
             k, v = line.strip().split("=", 1)
+            # setdefault: a real environment variable always wins over .env.
             os.environ.setdefault(k, v)
 
+# Imports that read env vars at import time must come *after* the loader above.
 import core  # noqa: E402
 from validate import VErr  # noqa: E402
 
 
 async def health(request):
+    """Liveness/readiness probe: always cheap, never touches session state."""
     return JSONResponse({"status": "ok"})
 
 
 def _bad_const(x):
+    """json.loads(parse_constant=...) hook that rejects NaN/Infinity literals.
+
+    Python's json module accepts NaN and +/-Infinity by default; the problem
+    statement does not. Raising here turns those bodies into MALFORMED_JSON.
+    """
     raise ValueError("bad constant")
 
 
 async def decide(request):
+    """POST /decide: parse the raw body, delegate to core.handle, map errors."""
     raw = await request.body()
     try:
+        # Parse the *bytes* ourselves so we fully control every failure mode.
         obj = json.loads(raw, parse_constant=_bad_const)
     except Exception:
         return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
     try:
+        # core.handle returns (http_status, body_dict) for both decisions and ACKs.
         status, body = await core.handle(obj)
         return JSONResponse(body, status_code=status)
     except VErr as e:
+        # Business/validation errors carry their own HTTP status + error code.
         return JSONResponse({"error": e.code}, status_code=e.status)
     except Exception as e:  # last resort: never crash the request
+        # Log the real failure but keep the delivery contract: a 200 ACK stops
+        # the sender from retrying forever because of a server-side bug.
         print("[app] unhandled", repr(e), file=sys.stderr, flush=True)
         return JSONResponse(dict(core.ACK), status_code=200)
 
 
+# Route table kept explicit so the public API surface is obvious at a glance.
 app = Starlette(routes=[
     Route("/health", health, methods=["GET"]),
     Route("/decide", decide, methods=["POST"]),

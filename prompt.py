@@ -1,3 +1,11 @@
+"""LLM prompt material for the fallback translator.
+
+`SYSTEM` is the fixed instruction: it teaches the model the exact keyword table,
+operator semantics, typing rules and a few worked examples. It is kept as one
+raw string so the wording is stable (the deterministic parser is primary; this
+prompt is only used when it fails). `user_msg` wraps one desk rule for the model.
+"""
+
 SYSTEM = r'''You are a compiler. A bank risk desk SPEAKS a fraud rule in English. You turn ONLY ITS CONDITION into an exact JSON condition tree using the keyword table below. Output ONLY a JSON object: {"when": COND}
 
 COND := {"fact": KEYWORD, "op": OP, "value": VALUE}
@@ -89,6 +97,11 @@ Text: "Hold it as a social engineering scam, keep checking the rest, if the memo
 
 
 def user_msg(text, errors=None):
+    """Build the user turn for one rule.
+
+    When `errors` is provided (from a previous lint failure) the model is asked
+    to correct exactly those problems, which drives the retry loop in compiler.py.
+    """
     m = "Rule text:\n" + text + "\n\nReturn only the JSON {\"when\": ...}."
     if errors:
         m += "\n\nYour previous answer had these problems, fix them:\n- " + "\n- ".join(errors)

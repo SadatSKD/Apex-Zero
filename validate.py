@@ -1,16 +1,25 @@
-"""Request validation (Problem Statement section 7 / 8.4). Raises VErr(status, code)."""
+"""Request validation (Problem Statement section 7 / 8.4).
+
+Every helper raises `VErr(status, code)` on the first problem; `core.handle`
+turns that into an HTTP error response. The order of checks is part of the
+contract (e.g. MALFORMED_JSON before UNKNOWN_TYPE, MISSING_FIELD before
+INVALID_FIELD).
+"""
 import re
 import datetime
 
+# All recognised event types.
 TYPES = {
     "ANALYST_VERDICT", "BENEFICIARY_ADD", "BILL_PAY", "CARD_TXN", "DEVICE_CHANGE", "LOGIN",
     "MFS_CASHOUT", "PASSWORD_RESET", "REMITTANCE_IN", "RULES_UPDATE", "SALARY_CREDIT",
     "SESSION_END", "SESSION_START", "SIM_SWAP", "TRANSFER",
 }
+# Money moving in (auto-approved credits) vs. money moving out (rule-evaluated).
 MONEY_IN = {"SALARY_CREDIT", "REMITTANCE_IN"}
 MONEY_OUT = {"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}
 MONEY = MONEY_IN | MONEY_OUT
 
+# Enumerations used by the spec.
 SEGMENTS = {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"}
 AGE_BANDS = {"18-25", "26-35", "36-45", "46-59", "60+"}
 RAILS = {"NPSB", "BEFTN", "RTGS", "INTERNAL"}
@@ -20,11 +29,14 @@ DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
            "DORMANT_REACTIVATION", "NONE"}
 
+# Timestamps are strictly "YYYY-MM-DDTHH:MM:SS+06:00"; dates are "YYYY-MM-DD".
 TS_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\+06:00$")
 DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
 
 class VErr(Exception):
+    """Validation/processing error carrying the HTTP status and error code."""
+
     def __init__(self, status, code):
         super().__init__(code)
         self.status = status
@@ -32,20 +44,24 @@ class VErr(Exception):
 
 
 def _missing():
+    """Raise the canonical response for an absent/null required field."""
     raise VErr(400, "MISSING_FIELD")
 
 
 def _invalid():
+    """Raise the canonical response for a present but malformed field."""
     raise VErr(400, "INVALID_FIELD")
 
 
 def need(d, k):
+    """Return d[k], requiring the key to exist and be non-null."""
     if k not in d or d[k] is None:
         _missing()
     return d[k]
 
 
 def v_str(d, k):
+    """Required non-empty-check-free string field."""
     v = need(d, k)
     if not isinstance(v, str):
         _invalid()
@@ -53,6 +69,7 @@ def v_str(d, k):
 
 
 def v_int(d, k, minimum=None):
+    """Required integer field (bool is rejected: type(v) is not int)."""
     v = need(d, k)
     if type(v) is not int:
         _invalid()
@@ -62,6 +79,7 @@ def v_int(d, k, minimum=None):
 
 
 def v_bool(d, k):
+    """Required boolean field (number 0/1 is not accepted)."""
     v = need(d, k)
     if type(v) is not bool:
         _invalid()
@@ -69,6 +87,7 @@ def v_bool(d, k):
 
 
 def v_enum(d, k, allowed):
+    """Required string field constrained to a set of allowed values."""
     v = v_str(d, k)
     if v not in allowed:
         _invalid()
@@ -76,6 +95,7 @@ def v_enum(d, k, allowed):
 
 
 def v_obj(d, k):
+    """Required object/dict field."""
     v = need(d, k)
     if not isinstance(v, dict):
         _invalid()
@@ -83,7 +103,12 @@ def v_obj(d, k):
 
 
 def parse_ts(v):
-    """-> (epoch_seconds (naive local as UTC), date, hour) or raises INVALID."""
+    """Parse the fixed +06:00 timestamp.
+
+    Returns (epoch_seconds, date, hour). The epoch is computed from the naive
+    local clock (i.e. +06:00 wall time treated as UTC) because only differences
+    between timestamps matter to the engine.
+    """
     if not isinstance(v, str):
         _invalid()
     m = TS_RE.match(v)
@@ -91,6 +116,7 @@ def parse_ts(v):
         _invalid()
     y, mo, d, h, mi, s = (int(x) for x in m.groups())
     try:
+        # Reject impossible calendar values like 2026-02-31.
         dt = datetime.datetime(y, mo, d, h, mi, s)
     except ValueError:
         _invalid()
@@ -99,10 +125,12 @@ def parse_ts(v):
 
 
 def v_ts(d, k):
+    """Parse a required timestamp field."""
     return parse_ts(need(d, k))
 
 
 def v_customer(ev):
+    """Validate the nested customer object shared by most event types."""
     c = v_obj(ev, "customer")
     v_str(c, "id")
     v_enum(c, "segment", SEGMENTS)
@@ -114,14 +142,17 @@ def v_customer(ev):
 
 
 def v_counterparty(ev):
+    """Validate a transfer counterparty; first_seen is required but may be null."""
     cp = v_obj(ev, "counterparty")
     v_str(cp, "account_id")
     v_str(cp, "bank")
     v_str(cp, "name")
+    # The key must be present (null is meaningful = never seen before) ...
     if "first_seen" not in cp:
         _missing()
     fs = cp["first_seen"]
     if fs is not None:
+        # ... and when present it must be a real calendar date string.
         if not isinstance(fs, str):
             _invalid()
         m = DATE_RE.match(fs)
@@ -134,13 +165,16 @@ def v_counterparty(ev):
 
 
 def v_memo(ev):
+    """Optional memo: may be absent or null, but must be a string otherwise."""
     if "memo" in ev and ev["memo"] is not None and not isinstance(ev["memo"], str):
         _invalid()
 
 
 def v_ruleset(rs):
+    """Validate the structural shape of a ruleset (rule text is compiled later)."""
     if not isinstance(rs, dict):
         _invalid()
+    # version is optional but must be a string when provided.
     v_str(rs, "version") if "version" in rs and rs["version"] is not None else None
     default = v_obj(rs, "default")
     v_enum(default, "decision", DECISIONS)
@@ -158,8 +192,13 @@ def v_ruleset(rs):
 
 
 def validate_envelope(o):
-    """Returns dict(sid, seq, type, ts, date, hour)."""
+    """Validate the fields common to every delivery.
+
+    Returns dict(sid, seq, type, ts, date, hour). Checks are ordered so the
+    more specific error code wins (e.g. UNKNOWN_TYPE before MISSING ts).
+    """
     if not isinstance(o, dict):
+        # A JSON array/number/string is structurally not an event.
         raise VErr(400, "MALFORMED_JSON")
     sid = v_str(o, "session_id")
     seq = v_int(o, "seq", 1)
@@ -193,6 +232,7 @@ def validate_fields(o, typ, session):
         v_ruleset(need(cfg, "rules"))
         return
     if typ == "SESSION_END":
+        # Nothing beyond the envelope to validate.
         return
     if typ == "RULES_UPDATE":
         v_ruleset(need(o, "rules"))
@@ -201,6 +241,7 @@ def validate_fields(o, typ, session):
         v_int(o, "ref_seq", 1)
         v_enum(o, "verdict", VERDICTS)
         return
+    # Remaining types all carry a customer block.
     v_customer(o)
     if typ == "BENEFICIARY_ADD":
         b = v_obj(o, "beneficiary")
@@ -218,9 +259,11 @@ def validate_fields(o, typ, session):
         v_str(o, "device_id")
         v_str(o, "method")
     elif typ == "SIM_SWAP":
+        # No extra fields beyond the customer block.
         pass
     elif typ in MONEY:
         v_str(o, "account_id")
+        # amount must be a positive integer (>= 1).
         v_int(o, "amount", 1)
         if typ == "BILL_PAY":
             v_str(o, "biller_category")
@@ -245,10 +288,11 @@ def validate_fields(o, typ, session):
             v_str(o, "geo")
             v_counterparty(o)
             v_memo(o)
-        # account checks
+        # Cross-check the referenced accounts against the live session ledger.
         if session is not None:
             if o["account_id"] not in session.balances:
                 raise VErr(400, "UNKNOWN_ACCOUNT")
+            # Internal transfers must name an account the session knows too.
             if typ == "TRANSFER" and o["rail"] == "INTERNAL":
                 if o["counterparty"]["account_id"] not in session.balances:
                     raise VErr(400, "UNKNOWN_ACCOUNT")

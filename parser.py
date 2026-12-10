@@ -1,23 +1,36 @@
 """Deterministic parser for the desk's controlled English (Rule Language 1.7).
 
-parse_condition(text) -> condition tree, or raises Fail when anything is not understood
-(then the caller falls back to the LLM).
+parse_condition(text) -> condition tree, or raises Fail when anything is not
+understood (the caller then falls back to the LLM).
+
+Pipeline: prep() rewrites the sentence into a token-friendly form (quoting
+lists, replacing outcomes with separators), tokenize() yields words and
+separators, P recursively parses the boolean structure, and resolve_atom()
+maps one leaf phrase onto a fact/op/value triple.
 """
 import re
 
 
 class Fail(Exception):
-    pass
+    """Raised whenever the text is outside the deterministic grammar."""
 
 
+# Number words used by "three things come together" style enumerations.
 NUMWORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+# Rail words as spoken -> rail enum values.
 ENUM_RAILS = {"npsb": "NPSB", "beftn": "BEFTN", "rtgs": "RTGS", "internal": "INTERNAL"}
+# Segment phrases -> segment enum values. Ordered: "expat famil" first so the
+# shorter "family" forms are matched before more generic words.
 SEGMENTS = [("expat famil", "EXPAT_FAMILY"), ("elderly", "ELDERLY"), ("student", "STUDENT"),
             ("salaried", "SALARIED"), ("business", "BUSINESS"), ("general", "GENERAL")]
+# Event-kind phrases -> event.type values ("mfs cash-out" must precede "cash-out").
 TYPES = [("mfs cash-out", "MFS_CASHOUT"), ("cash-out", "MFS_CASHOUT"), ("card payment", "CARD_TXN"),
          ("bill payment", "BILL_PAY"), ("transfer", "TRANSFER")]
 
+# Matches the reason phrase itself (the action words are stripped as outcomes).
 REASON = r"(?:an?\s+)?(?:account takeover|mule activity|social engineering scam|card testing|dormant reactivation)"
+# Phrases that belong to the action/outcome part, not the condition. They are
+# replaced by a separator so the condition parser never sees them.
 OUTCOME_PATS = [
     r"(?:then\s+)?(?:approve|hold|decline)\s+it(?:\s+for\s+the\s+analysts)?(?:\s+for\s+review)?",
     r"(?:as|with)\s+" + REASON,
@@ -31,51 +44,78 @@ OUTCOME_PATS = [
 
 # ---------------------------------------------------------------- preprocessing
 def prep(text):
+    """Normalize the sentence and protect quoted strings/lists.
+
+    Quoted strings become placeholders q0, q1, ... kept in `quotes`;
+    "one of ..."/"contains any of ..." enumerations collapse into single
+    tokens whose indices are kept in `lists`. Everything is lowercased.
+    """
+    # Normalize curly apostrophes to straight ones.
     t = text.replace("’", "'").replace("‘", "'")
     quotes = []
 
     def q(m):
+        """Replace one quoted string with a placeholder token."""
         quotes.append(m.group(1))
         return f" q{len(quotes) - 1} "
 
+    # Both straight and smart double quotes delimit a quoted value.
     t = re.sub(r'["“”]([^"“”]*)["“”]', q, t)
     t = t.lower()
     lists = []
 
     def lst(kind):
+        """Collapse a matched qN-list into a single '<kind>_lN' token."""
         def f(m):
+            # Placeholder indices referenced by the matched list.
             idx = [int(x) for x in re.findall(r"q(\d+)", m.group(1))]
             lists.append(idx)
             return f" {kind}_l{len(lists) - 1} "
         return f
 
+    # A list of quoted placeholders separated by commas and/or "and"/"or".
     qlist = r"(q\d+(?:\s*(?:,|and|or)\s*q\d+)*)"
+    # "contains any of these, ignoring case: ..." -> containsany_lN
     t = re.sub(r"contains\s+any\s+of\s+these(?:\s*,\s*ignoring\s+case)?\s*:?\s*" + qlist, lst("containsany"), t)
+    # "none of these ..." -> notin_lN, "one of these ..." -> in_lN
     t = re.sub(r"(?:is\s+)?none\s+of\s+(?:these\s*:?\s*)?" + qlist, lst("notin"), t)
     t = re.sub(r"(?:is\s+)?one\s+of\s+(?:these\s*:?\s*)?" + qlist, lst("in"), t)
+    # Empty-list phrasings collapse to fixed tokens with a known truth value.
     t = re.sub(r"(?:is\s+)?none\s+of\s+an\s+empty\s+list\s+of\s+values(?:\s*,\s*which\s+is\s+always\s+true)?", " notin_empty ", t)
     t = re.sub(r"(?:is\s+)?one\s+of\s+an\s+empty\s+list\s+of\s+values(?:\s*,\s*which\s+is\s+never\s+true)?", " in_empty ", t)
     t = re.sub(r"contains\s+any\s+of\s+an\s+empty\s+list(?:\s+of\s+\w+)?(?:\s*,\s*which\s+is\s+never\s+true)?", " containsany_empty ", t)
     # the four kinds of outgoing payments
+    # "outgoing payments" (plus any parenthetical list) -> a single outpay token.
     t = re.sub(r"outgoing\s+payments?\s*(?:\([^)]*\))?", " outpay ", t)
+    # Remove any leftover "(a transfer, ...)" parenthetical enumeration.
     t = re.sub(r"\((?:an?\s+)?transfers?,[^)]*\)", " ", t)
+    # Conversational filler that adds no condition.
     t = re.sub(r"on\s+top\s+of\s+(?:both\s+of\s+|all\s+of\s+)?(?:those|these)(?:\s+(?:two|three|four))?", " ", t)
+    # Currency words never change the numeric value.
     t = re.sub(r"\btaka\b|\bbdt\b|\btk\b", " ", t)
+    # "not counting this one" / "excluding the current event" -> removed.
     t = re.sub(r",?\s*(?:not\s+counting|excluding|without\s+counting)\s+(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s*,?", " ", t)
+    # Combined nouns become single tokens the atom resolver knows.
     t = re.sub(r"transfers?\s+(?:and|or)\s+(?:mfs\s+)?cash-outs?", " transfers_cashouts ", t)
     t = re.sub(r"(?:transfers?\s+(?:and|or)\s+logins?|logins?\s+(?:and|or)\s+transfers?)", " transfers_logins ", t)
+    # "including this one" -> incthis (affects inclusive window features).
     t = re.sub(r",?\s*(?:counting|including)\s+(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s*,?", " incthis ", t)
+    # "missing or null" -> a single is_missing marker.
     t = re.sub(r"(?:is\s+)?missing\s+or\s+null", " ismissing ", t)
+    # Strip the outcome/action clauses: they are parsed separately.
     for pat in OUTCOME_PATS:
         t = re.sub(pat, " ¦ ", t)
+    # Sentence-ending periods also act as soft separators.
     t = re.sub(r"\.(?=\s|$)", " ¦ ", t)
     return t, quotes, lists
 
 
+# One token = separator, sentence boundary, or a run of non-space characters.
 TOK = re.compile(r"[,;:]|¦|[^\s,;:¦]+")
 
 
 def tokenize(t):
+    """Split prepped text into tokens and clean separator/filler noise."""
     toks = TOK.findall(t)
     out = []
     for x in toks:
@@ -89,7 +129,7 @@ def tokenize(t):
         out.pop(0)
     while out and out[-1] in {",", ";", ":", "and", "then", "or", "but"}:
         out.pop()
-    # collapse repeated separators
+    # collapse repeated separators (e.g. ";;" or ",;")
     res = []
     for x in out:
         if x in {",", ";"} and res and res[-1] in {",", ";"}:
@@ -100,24 +140,42 @@ def tokenize(t):
 
 # ---------------------------------------------------------------- structure
 class P:
+    """Recursive-descent parser over the token list.
+
+    Grammar roughly:
+      seq   := item (sep item)*                       -> all/any
+      item  := "both" item "and" item
+             | "either" item ("or" item)+
+             | "it is not the case that" item
+             | ("all"/"any" ... "of these") ":" seq
+             | "<N> things ..." ":" seq
+             | atom
+      atom  := words up to the next separator -> resolve_atom()
+    """
+
     def __init__(self, toks, ctx):
+        # t: tokens, i: cursor, ctx: {"quotes", "lists", "salvage", ...}
         self.t, self.i, self.ctx = toks, 0, ctx
 
     def peek(self, k=0):
+        """Look ahead k tokens without consuming; None past the end."""
         return self.t[self.i + k] if self.i + k < len(self.t) else None
 
     def starts(self, *words):
+        """True if the upcoming tokens are exactly `words`."""
         return self.t[self.i:self.i + len(words)] == list(words)
 
     def sep(self):
         """Peek a separator run. -> (kind, new_i) kind in and/or/comma or None"""
         j = self.i
         saw_comma = False
+        # Skip any run of commas/semicolons first.
         while j < len(self.t) and self.t[j] in {",", ";"}:
             saw_comma = True
             j += 1
         if j < len(self.t) and self.t[j] in {"and", "or"}:
             w = self.t[j]
+            # "X or more/less" is a comparison, not a boolean separator.
             if w == "or" and j + 1 < len(self.t) and self.t[j + 1] in {"more", "less"}:
                 return None
             # "and"/"or" followed by nothing is malformed
@@ -127,6 +185,11 @@ class P:
         return None
 
     def seq(self, forced=None):
+        """Parse a separator-separated sequence of items into all/any.
+
+        `forced` ("and"/"or") is used when an explicit prefix like
+        "all of these:" already declared the connective.
+        """
         items = [self.item()]
         kinds = set()
         while True:
@@ -135,6 +198,7 @@ class P:
                 break
             kind, nj = r
             self.i = nj
+            # A bare comma carries no connective; ignore it for kind detection.
             if kind != "comma":
                 kinds.add(kind)
             items.append(self.item())
@@ -143,15 +207,18 @@ class P:
         if forced:
             kind = forced
         else:
+            # Mixing "and" and "or" at one level is ambiguous -> reject.
             if len(kinds) > 1:
                 raise Fail("mixed and/or")
             kind = "or" if kinds == {"or"} else "and"
         return {"all" if kind == "and" else "any": items}
 
     def item(self):
+        """Parse one structural item: a prefix form or a leaf atom."""
         if self.i >= len(self.t):
             raise Fail("unexpected end")
         if self.starts("both"):
+            # "both A and B" -> exactly two children (nested for >2).
             self.i += 1
             a = self.item()
             r = self.sep()
@@ -161,6 +228,7 @@ class P:
             b = self.item()
             return {"all": [a, b]}
         if self.starts("either"):
+            # "either A, B, or C" -> any() over at least two children.
             self.i += 1
             items = [self.item()]
             while True:
@@ -169,6 +237,8 @@ class P:
                     self.i = r[1]
                     items.append(self.item())
                 elif r and r[0] == "comma" and self._more_or():
+                    # A comma belongs to the "either" list only if an "or"
+                    # still follows before any "and".
                     self.i = r[1]
                     items.append(self.item())
                 else:
@@ -177,19 +247,24 @@ class P:
                 raise Fail("either without or")
             return {"any": items}
         if self.starts("it", "is", "not", "the", "case", "that"):
+            # Whole-group negation: "it is not the case that ...".
             self.i += 6
             return {"not": self.item()}
+        # Explicit group prefixes, each mapping to its connective.
         for words, kind in ((("all", "of", "these"), "and"), (("every", "one", "of", "these"), "and"),
                             (("any", "one", "of", "these"), "or"), (("at", "least", "one", "of", "these"), "or"),
                             (("any", "of", "these"), "or"), (("all", "of", "the", "following"), "and"),
                             (("any", "of", "the", "following"), "or")):
             if self.starts(*words):
                 self.i += len(words)
+                # Optional ":" or "," after the prefix.
                 if self.peek() in {":", ","}:
                     self.i += 1
                 return self.seq(kind)
+        # "three things come together: ..." style enumeration (always AND).
         if self.peek() in NUMWORDS or (self.peek() and self.peek().isdigit() and self.peek(1) == "things"):
             if self.peek(1) == "things":
+                # Skip the lead-in words up to the colon.
                 while self.peek() not in {":", None}:
                     self.i += 1
                 if self.peek() == ":":
@@ -198,6 +273,10 @@ class P:
         return self.atom()
 
     def _more_or(self):
+        """True if the upcoming comma-separated run reaches an "or" first.
+
+        Used to decide whether a comma continues an "either" list.
+        """
         # comma followed (later) by an 'or' before any 'and' -> part of the either list
         j = self.i + 1
         depth_limit = len(self.t)
@@ -210,11 +289,14 @@ class P:
         return False
 
     def atom(self):
+        """Collect raw words of one leaf and resolve them to fact/op/value."""
         j = self.i
         while j < len(self.t):
             x = self.t[j]
+            # Comma/semicolon or a real "and" ends the atom.
             if x in {",", ";", "and"}:
                 break
+            # "or" ends it too, except in "or more"/"or less" comparisons.
             if x == "or" and not (j + 1 < len(self.t) and self.t[j + 1] in {"more", "less"}):
                 break
             j += 1
@@ -226,6 +308,8 @@ class P:
             return resolve_atom(" ".join(words), self.ctx)
         except Fail:
             if self.ctx.get("salvage"):
+                # Salvage mode: keep an unreadable clause as an undefined fact
+                # so the rest of the rule still compiles.
                 txt = " ".join(words)
                 self.ctx.setdefault("unparsed", []).append(txt)
                 if re.search(r"\bismissing\b|\bis missing\b", txt):
@@ -236,9 +320,12 @@ class P:
 
 # ---------------------------------------------------------------- atoms
 def has(a, *pats):
+    """True if any of the regex patterns appears in the atom text."""
     return any(re.search(p, a) for p in pats)
 
 
+# Comparator phrases -> (operator). Ordered from most specific to most generic.
+# The parser takes the *right-most* match so "at least 5" wins over a bare "is".
 CMPS = [
     (r"(-?\d+)\s+or\s+more", "gte"), (r"at\s+least\s+(-?\d+)", "gte"),
     (r"(-?\d+)\s+or\s+less", "lte"), (r"no\s+more\s+than\s+(-?\d+)", "lte"), (r"at\s+most\s+(-?\d+)", "lte"),
@@ -249,12 +336,19 @@ CMPS = [
 
 
 def num_cmp(a):
+    """Extract (operator, integer) from a numeric phrase, or None.
+
+    Handles explicit comparators plus zero-phrasings such as "no cash-outs"
+    (which mean == 0, not "missing").
+    """
     best = None
     for pat, op in CMPS:
         for m in re.finditer(pat, a):
+            # Right-most match wins: the comparator nearest the number.
             if best is None or m.start() > best[0]:
                 best = (m.start(), op, int(m.group(1)))
     if not best:
+        # Natural-language zero: "no X", "hasn't made any", "zero" ...
         if re.search(r"\bno\s+outpay|\bnot\s+(?:made|sent)\s+any|\bnone\b|\bhasn't\s+(?:made|sent)|\bzero\b|\bno\s+(?:card|failed|bill|mfs|cash)", a):
             return "eq", 0
         return None
@@ -262,10 +356,12 @@ def num_cmp(a):
 
 
 def leaf(f, op, v=None):
+    """Construct one condition-tree leaf."""
     return {"fact": f, "op": op, "value": v}
 
 
 def quoted(a, ctx):
+    """Return the quoted string referenced by a qN placeholder, or None."""
     m = re.search(r"\bq(\d+)\b", a)
     if not m:
         return None
@@ -273,10 +369,12 @@ def quoted(a, ctx):
 
 
 def list_cmp(a, ctx):
+    """Resolve in/not_in/contains_any list tokens to (op, list-of-strings)."""
     m = re.search(r"\b(containsany|notin|in)_l(\d+)\b", a)
     if m:
         op = {"containsany": "contains_any", "notin": "not_in", "in": "in"}[m.group(1)]
         return op, [ctx["quotes"][i] for i in ctx["lists"][int(m.group(2))]]
+    # The "empty list" phrasings become the empty list value (often false).
     m = re.search(r"\b(containsany|notin|in)_empty\b", a)
     if m:
         op = {"containsany": "contains_any", "notin": "not_in", "in": "in"}[m.group(1)]
@@ -289,12 +387,14 @@ def str_cmp(a, ctx):
     s = quoted(a, ctx)
     if s is None:
         return None
+    # Negation may be phrased in several ways around the quoted value.
     if has(a, r"is\s+not\s+equal\s+to", r"something\s+other\s+than", r"\bis\s+not\b", r"\bnot\s+equal"):
         return "neq", s
     return "eq", s
 
 
 def numeric_leaf(fact, a, require=True):
+    """Build a numeric comparison leaf; tolerates 'missing' and optional comparators."""
     c = num_cmp(a)
     if not c:
         if has(a, r"missing"):
@@ -306,6 +406,14 @@ def numeric_leaf(fact, a, require=True):
 
 
 def _resolve_core(a, ctx):
+    """Map one lowercased atom phrase onto a fact/op/value leaf.
+
+    This is a long, ordered cascade of keyword rules. Order matters: specific
+    constructions (lists, memos, "never paid this payee", ...) are tested
+    before generic ones (amounts, event type), and unrecognised text raises
+    Fail so the compiler can try the LLM / salvage path instead.
+    """
+    # Collapse whitespace and turn percent wording into the pct marker.
     a = re.sub(r"\s+", " ", a.strip())
     a = re.sub(r"\bpercent(?:age)?\b|%", " pct ", a)
     # --- missing
@@ -314,25 +422,34 @@ def _resolve_core(a, ctx):
     else:
         miss = False
     # --- window / unit extraction
+    # W is the window size in minutes when the phrase describes a count/sum
+    # over the last N minutes. Several phrasings are supported; the matched
+    # window text is removed from the atom so it cannot confuse value parsing.
     W = None
     mw = re.search(r"(?:in|over|within|during|across)?\s*the\s+(?:last\s+|past\s+|previous\s+|preceding\s+)?(\d+)\s+minutes?(?:\s+(?:before|prior\s+to|leading\s+up\s+to)\s+(?:this|the\s+current|it)(?:\s+\w+)?)?", a)
     if not mw:
         mw = re.search(r"(?:in|over)\s+(?:the\s+)?(?:last|past|previous)\s+(\d+)\s+minutes?", a)
     if not mw:
         mw = re.search(r"(\d+)\s+minutes?\s+(?:before|prior\s+to)\s+(?:this|the\s+current)(?:\s+\w+)?", a)
+    # "N minutes ago" is a recency value, not a window: leave it in place.
     if mw and not re.search(r"minutes?\s+ago", mw.group(0)):
         W = int(mw.group(1))
         a = a[:mw.start()] + " " + a[mw.end():]
+    # Normalize remaining "<N> units" phrases to the bare number ("30 days
+    # ago or more" -> "30 or more") so the comparator regexes can read them.
     a = re.sub(r"(\d+)\s+(?:minutes?|days?)\s+ago", r"\1", a)
     a = re.sub(r"(\d+)\s+days?\s+old", r"\1", a)
     a = re.sub(r"(\d+)\s+days?\b", r"\1", a)
     a = re.sub(r"(\d+)\s+times?\b", r"\1", a)
     a = re.sub(r"\s+", " ", a).strip()
+    # Inclusion markers: "counting this one" changes which event set is summed.
     inc = has(a, r"\bincthis\b", r"including\s+(?:this|the\s+current)", r"counting\s+(?:this|the\s+current)", r"this\s+one\s+included", r"this\s+(?:one\s+)?also\s+counts", r"\binclusive\b")
+    # Device-scoped phrasing ("from the same device").
     same_dev = has(a, r"same\s+device|this\s+device|that\s+device|the\s+device|from\s+a\s+device|one\s+device")
     cnt_word = has(a, r"\bnumber\s+of\b", r"\bcount\b", r"\bhow\s+many\b", r"or\s+more\b", r"at\s+least", r"more\s+than", r"less\s+than", r"or\s+less", r"no\s+more\s+than")
 
     # ---------------- list / string ops first for free-text fields
+    # Resolve "in/not_in/contains_any" token early; several field branches use it.
     lc = list_cmp(a, ctx)
 
     # --- memo
@@ -469,6 +586,9 @@ def _resolve_core(a, ctx):
         return numeric_leaf("f.cust_amt_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
 
     # --- outgoing payments
+    # These all key on the "outpay" token produced by prep(). Only the exact
+    # windows offered by the keyword table are valid; anything else becomes
+    # x.undefined (a deliberately never-true fact), never a near substitute.
     if has(a, r"outpay"):
         if has(a, r"minutes?\s+since", r"since\s+the\s+(?:last|previous|latest)", r"(?:last|previous|latest)\s+outpay") and W is None:
             if miss:
@@ -489,6 +609,8 @@ def _resolve_core(a, ctx):
         return numeric_leaf("x.undefined", a)
 
     # --- built-ins
+    # Session/event facts that are not window features: average amount,
+    # available balance, hour of day.
     if has(a, r"\bpct\b") and has(a, r"average|monthly|avg"):
         return numeric_leaf("txn.amount_pct_of_monthly_avg", a)
     if has(a, r"\bbalance\b|could\s+still\s+spend|available\s+funds"):
@@ -663,6 +785,8 @@ def _resolve_core(a, ctx):
         if re.search(r"^(?:it(?:'s|\s+is)|this\s+is|the\s+event\s+is)\s+not\s+(?:an?\s+)?" + re.escape(w) + r"s?$", a):
             return leaf("event.type", "neq", v)
     # --- unknown concepts: the desk may deliberately mention things the table lacks
+    # (risk scores, unsupported windows, ...). These compile to x.undefined so
+    # the rule stays syntactically valid but that clause never fires.
     if has(a, r"risk\s+score", r"\bscore\b", r"fraud\s+probability", r"\bvelocity\b", r"credit\s+(?:limit|score)"):
         c = num_cmp(a)
         if c:
@@ -673,11 +797,21 @@ def _resolve_core(a, ctx):
 
 
 def parse_condition(text, salvage=False, report=None):
+    """Parse a full rule text into a condition tree.
+
+    Args:
+        text:    the desk's sentence (the action part is stripped by prep()).
+        salvage: on unreadable clauses, keep placeholders instead of failing.
+        report:  optional list filled with the unparsed clause texts.
+    Raises Fail when the text is not fully understood and salvage is disabled.
+    """
+    # Rewrite/protect literals, then tokenize and parse structurally.
     t, quotes, lists = prep(text)
     toks = tokenize(t)
     ctx = {"quotes": quotes, "lists": lists, "salvage": salvage}
     p = P(toks, ctx)
     node = p.seq()
+    # Leftover tokens mean the grammar did not consume the whole sentence.
     if p.i != len(toks):
         raise Fail("trailing tokens: " + " ".join(toks[p.i:]))
     if report is not None:
@@ -685,14 +819,25 @@ def parse_condition(text, salvage=False, report=None):
     return node
 
 
+# "is (not) equal to the number N" / "the string \"...\"" constructions.
+# Groups: (connective)(number|string)(qN placeholder | literal digits).
 TYPED = re.compile(r"(is\s+not\s+equal\s+to|is\s+something\s+other\s+than|is\s+equal\s+to|equals|equal\s+to|is)\s+the\s+(number|string)\s+(?:q(\d+)|(-?\d+))")
+# Same idea for bare true/false/null typed values.
 TYPED_BOOL = re.compile(r"(is\s+not\s+equal\s+to|is\s+something\s+other\s+than|equals|is\s+equal\s+to)\s+(true|false|null)\b")
 
 
 def resolve_atom(a, ctx):
+    """Resolve a typed-literal atom, then fall back to the keyword cascade.
+
+    The typed forms ("... equals the number 1", '... is the string "5000"')
+    need the value's JSON type preserved, so they are handled before
+    _resolve_core: the typed part is replaced with a harmless "is 0" so the
+    field/keyword part can still be identified, then op/value are overwritten.
+    """
     a = re.sub(r"\s+", " ", a.strip())
     m = TYPED.search(a)
     if m:
+        # Negated connectives start with "is not"/"is something".
         neg = m.group(1).startswith(("is not", "is something"))
         if m.group(2) == "number":
             val = int(m.group(4) or 0) if m.group(4) is not None else None
@@ -704,9 +849,11 @@ def resolve_atom(a, ctx):
                 raise Fail("typed string")
             val = ctx["quotes"][int(m.group(3))]
             repl = f" is q{m.group(3)} is 0 "
+        # Resolve the surrounding field phrase with the typed part neutralized.
         lf = _resolve_core(a[:m.start()] + repl + a[m.end():], ctx)
         if "fact" not in lf:
             raise Fail("typed on group")
+        # ... then impose the type-correct operator/value.
         lf["op"] = "neq" if neg else "eq"
         lf["value"] = val
         return lf
