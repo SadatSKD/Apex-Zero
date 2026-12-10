@@ -10,6 +10,7 @@ import time
 import httpx
 
 import prompt as P
+import parser as PS
 from engine import Ruleset
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -186,6 +187,7 @@ def lint(text, cond):
 
 # ---------------------------------------------------------------- compile one rule
 _sem = None
+_llm_off_until = 0.0
 
 
 def _semaphore():
@@ -206,6 +208,10 @@ async def _attempt(model, text, errors, deadline, per_try=5.0):
                 data = await asyncio.wait_for(
                     gemini(model, P.user_msg(text, errors), min(per_try, left)), min(per_try, left) + 0.5)
         except httpx.HTTPStatusError as e:
+            global _llm_off_until
+            if e.response.status_code == 429 and "PerDay" in e.response.text:
+                _llm_off_until = time.monotonic() + 1800
+                raise RuntimeError("daily quota exhausted")
             if e.response.status_code in (429, 500, 502, 503, 504):
                 await asyncio.sleep(min(0.6 * (k + 1), max(0.0, deadline - time.monotonic() - 0.4)))
                 continue
@@ -219,6 +225,8 @@ async def llm_condition(text, deadline):
     """Sequential with failover: model A, then model B / lint feedback. First lint-clean wins."""
     best = None
     errors = None
+    if time.monotonic() < _llm_off_until or not API_KEY:
+        return None
     for i in range(4):
         model = MODELS[i % len(MODELS)]
         if deadline - time.monotonic() < 0.6:
@@ -245,7 +253,21 @@ async def compile_rule(rule, deadline):
     then, stop = parse_outcome(text)
     cond = _cache.get(key)
     if cond is None:
-        cond = await llm_condition(text, deadline)
+        try:
+            cond = PS.parse_condition(text)
+            cond = norm_cond(cond)
+            perrs = lint(text, cond)
+            if perrs:
+                log("parser lint failed", perrs)
+                cond = None
+        except PS.Fail as e:
+            log("parser fallback to LLM:", str(e)[:100])
+            cond = None
+        except Exception as e:
+            log("parser error", repr(e)[:100])
+            cond = None
+        if cond is None:
+            cond = await llm_condition(text, deadline)
         if cond is not None:
             _cache[key] = cond
             save_cache()

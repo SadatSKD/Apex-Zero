@@ -1,0 +1,653 @@
+"""Deterministic parser for the desk's controlled English (Rule Language 1.7).
+
+parse_condition(text) -> condition tree, or raises Fail when anything is not understood
+(then the caller falls back to the LLM).
+"""
+import re
+
+
+class Fail(Exception):
+    pass
+
+
+NUMWORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+ENUM_RAILS = {"npsb": "NPSB", "beftn": "BEFTN", "rtgs": "RTGS", "internal": "INTERNAL"}
+SEGMENTS = [("expat famil", "EXPAT_FAMILY"), ("elderly", "ELDERLY"), ("student", "STUDENT"),
+            ("salaried", "SALARIED"), ("business", "BUSINESS"), ("general", "GENERAL")]
+TYPES = [("mfs cash-out", "MFS_CASHOUT"), ("cash-out", "MFS_CASHOUT"), ("card payment", "CARD_TXN"),
+         ("bill payment", "BILL_PAY"), ("transfer", "TRANSFER")]
+
+REASON = r"(?:an?\s+)?(?:account takeover|mule activity|social engineering scam|card testing|dormant reactivation)"
+OUTCOME_PATS = [
+    r"(?:then\s+)?(?:approve|hold|decline)\s+it(?:\s+for\s+the\s+analysts)?(?:\s+for\s+review)?",
+    r"(?:as|with)\s+" + REASON,
+    r"with\s+no\s+fraud\s+reason",
+    r"freeze\s+the\s+account",
+    r"(?:don't|do\s+not|dont)\s+check\s+any\s+further\s+rules",
+    r"keep\s+checking\s+the\s+rest",
+    r"once\s+(?:that|this|it)\s+(?:matches|happens|is\s+true)",
+]
+
+
+# ---------------------------------------------------------------- preprocessing
+def prep(text):
+    t = text.replace("’", "'").replace("‘", "'")
+    quotes = []
+
+    def q(m):
+        quotes.append(m.group(1))
+        return f" q{len(quotes) - 1} "
+
+    t = re.sub(r'["“”]([^"“”]*)["“”]', q, t)
+    t = t.lower()
+    lists = []
+
+    def lst(kind):
+        def f(m):
+            idx = [int(x) for x in re.findall(r"q(\d+)", m.group(1))]
+            lists.append(idx)
+            return f" {kind}_l{len(lists) - 1} "
+        return f
+
+    qlist = r"(q\d+(?:\s*(?:,|and|or)\s*q\d+)*)"
+    t = re.sub(r"contains\s+any\s+of\s+these(?:\s*,\s*ignoring\s+case)?\s*:?\s*" + qlist, lst("containsany"), t)
+    t = re.sub(r"(?:is\s+)?none\s+of\s+(?:these\s*:?\s*)?" + qlist, lst("notin"), t)
+    t = re.sub(r"(?:is\s+)?one\s+of\s+(?:these\s*:?\s*)?" + qlist, lst("in"), t)
+    t = re.sub(r"(?:is\s+)?none\s+of\s+an\s+empty\s+list\s+of\s+values(?:\s*,\s*which\s+is\s+always\s+true)?", " notin_empty ", t)
+    t = re.sub(r"(?:is\s+)?one\s+of\s+an\s+empty\s+list\s+of\s+values(?:\s*,\s*which\s+is\s+never\s+true)?", " in_empty ", t)
+    t = re.sub(r"contains\s+any\s+of\s+an\s+empty\s+list(?:\s+of\s+\w+)?(?:\s*,\s*which\s+is\s+never\s+true)?", " containsany_empty ", t)
+    # the four kinds of outgoing payments
+    t = re.sub(r"outgoing\s+payments?\s*(?:\([^)]*\))?", " outpay ", t)
+    t = re.sub(r"\((?:an?\s+)?transfers?,[^)]*\)", " ", t)
+    t = re.sub(r"on\s+top\s+of\s+(?:both\s+of\s+|all\s+of\s+)?(?:those|these)(?:\s+(?:two|three|four))?", " ", t)
+    t = re.sub(r"\btaka\b|\bbdt\b|\btk\b", " ", t)
+    t = re.sub(r",?\s*(?:counting|including)\s+(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s*,?", " incthis ", t)
+    t = re.sub(r"(?:is\s+)?missing\s+or\s+null", " ismissing ", t)
+    for pat in OUTCOME_PATS:
+        t = re.sub(pat, " ¦ ", t)
+    t = re.sub(r"\.(?=\s|$)", " ¦ ", t)
+    return t, quotes, lists
+
+
+TOK = re.compile(r"[,;:]|¦|[^\s,;:¦]+")
+
+
+def tokenize(t):
+    toks = TOK.findall(t)
+    out = []
+    for x in toks:
+        if x == "¦":
+            out.append(";")  # sentence boundary acts like a soft separator; cleaned below
+        else:
+            out.append(x)
+    # clean: drop leading/trailing separators and fillers
+    LEAD = {",", ";", ":", "and", "then", "if", "when", "whenever", "where", "that", "so", "also", "but", "which"}
+    while out and out[0] in LEAD:
+        out.pop(0)
+    while out and out[-1] in {",", ";", ":", "and", "then", "or", "but"}:
+        out.pop()
+    # collapse repeated separators
+    res = []
+    for x in out:
+        if x in {",", ";"} and res and res[-1] in {",", ";"}:
+            continue
+        res.append(x)
+    return res
+
+
+# ---------------------------------------------------------------- structure
+class P:
+    def __init__(self, toks, ctx):
+        self.t, self.i, self.ctx = toks, 0, ctx
+
+    def peek(self, k=0):
+        return self.t[self.i + k] if self.i + k < len(self.t) else None
+
+    def starts(self, *words):
+        return self.t[self.i:self.i + len(words)] == list(words)
+
+    def sep(self):
+        """Peek a separator run. -> (kind, new_i) kind in and/or/comma or None"""
+        j = self.i
+        saw_comma = False
+        while j < len(self.t) and self.t[j] in {",", ";"}:
+            saw_comma = True
+            j += 1
+        if j < len(self.t) and self.t[j] in {"and", "or"}:
+            w = self.t[j]
+            if w == "or" and j + 1 < len(self.t) and self.t[j + 1] in {"more", "less"}:
+                return None
+            # "and"/"or" followed by nothing is malformed
+            return (w, j + 1)
+        if saw_comma and j < len(self.t):
+            return ("comma", j)
+        return None
+
+    def seq(self, forced=None):
+        items = [self.item()]
+        kinds = set()
+        while True:
+            r = self.sep()
+            if not r:
+                break
+            kind, nj = r
+            self.i = nj
+            if kind != "comma":
+                kinds.add(kind)
+            items.append(self.item())
+        if len(items) == 1:
+            return items[0]
+        if forced:
+            kind = forced
+        else:
+            if len(kinds) > 1:
+                raise Fail("mixed and/or")
+            kind = "or" if kinds == {"or"} else "and"
+        return {"all" if kind == "and" else "any": items}
+
+    def item(self):
+        if self.i >= len(self.t):
+            raise Fail("unexpected end")
+        if self.starts("both"):
+            self.i += 1
+            a = self.item()
+            r = self.sep()
+            if not r or r[0] != "and":
+                raise Fail("both without and")
+            self.i = r[1]
+            b = self.item()
+            return {"all": [a, b]}
+        if self.starts("either"):
+            self.i += 1
+            items = [self.item()]
+            while True:
+                r = self.sep()
+                if r and r[0] == "or":
+                    self.i = r[1]
+                    items.append(self.item())
+                elif r and r[0] == "comma" and self._more_or():
+                    self.i = r[1]
+                    items.append(self.item())
+                else:
+                    break
+            if len(items) < 2:
+                raise Fail("either without or")
+            return {"any": items}
+        if self.starts("it", "is", "not", "the", "case", "that"):
+            self.i += 6
+            return {"not": self.item()}
+        for words, kind in ((("all", "of", "these"), "and"), (("every", "one", "of", "these"), "and"),
+                            (("any", "one", "of", "these"), "or"), (("at", "least", "one", "of", "these"), "or"),
+                            (("any", "of", "these"), "or"), (("all", "of", "the", "following"), "and"),
+                            (("any", "of", "the", "following"), "or")):
+            if self.starts(*words):
+                self.i += len(words)
+                if self.peek() in {":", ","}:
+                    self.i += 1
+                return self.seq(kind)
+        if self.peek() in NUMWORDS or (self.peek() and self.peek().isdigit() and self.peek(1) == "things"):
+            if self.peek(1) == "things":
+                while self.peek() not in {":", None}:
+                    self.i += 1
+                if self.peek() == ":":
+                    self.i += 1
+                return self.seq("and")
+        return self.atom()
+
+    def _more_or(self):
+        # comma followed (later) by an 'or' before any 'and' -> part of the either list
+        j = self.i + 1
+        depth_limit = len(self.t)
+        while j < depth_limit:
+            if self.t[j] == "or" and not (j + 1 < depth_limit and self.t[j + 1] in {"more", "less"}):
+                return True
+            if self.t[j] == "and":
+                return False
+            j += 1
+        return False
+
+    def atom(self):
+        j = self.i
+        while j < len(self.t):
+            x = self.t[j]
+            if x in {",", ";", "and"}:
+                break
+            if x == "or" and not (j + 1 < len(self.t) and self.t[j + 1] in {"more", "less"}):
+                break
+            j += 1
+        words = self.t[self.i:j]
+        if not words:
+            raise Fail("empty atom")
+        self.i = j
+        return resolve_atom(" ".join(words), self.ctx)
+
+
+# ---------------------------------------------------------------- atoms
+def has(a, *pats):
+    return any(re.search(p, a) for p in pats)
+
+
+CMPS = [
+    (r"(-?\d+)\s+or\s+more", "gte"), (r"at\s+least\s+(-?\d+)", "gte"),
+    (r"(-?\d+)\s+or\s+less", "lte"), (r"no\s+more\s+than\s+(-?\d+)", "lte"), (r"at\s+most\s+(-?\d+)", "lte"),
+    (r"more\s+than\s+(-?\d+)", "gt"), (r"less\s+than\s+(-?\d+)", "lt"),
+    (r"(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than|does\s+not\s+equal)\s+(?:the\s+number\s+)?(-?\d+)", "neq"),
+    (r"(?:equals|equal\s+to|is\s+exactly|is|was|=)\s+(?:the\s+number\s+)?(-?\d+)\b", "eq"),
+]
+
+
+def num_cmp(a):
+    best = None
+    for pat, op in CMPS:
+        for m in re.finditer(pat, a):
+            if best is None or m.start() > best[0]:
+                best = (m.start(), op, int(m.group(1)))
+    if not best:
+        return None
+    return best[1], best[2]
+
+
+def leaf(f, op, v=None):
+    return {"fact": f, "op": op, "value": v}
+
+
+def quoted(a, ctx):
+    m = re.search(r"\bq(\d+)\b", a)
+    if not m:
+        return None
+    return ctx["quotes"][int(m.group(1))]
+
+
+def list_cmp(a, ctx):
+    m = re.search(r"\b(containsany|notin|in)_l(\d+)\b", a)
+    if m:
+        op = {"containsany": "contains_any", "notin": "not_in", "in": "in"}[m.group(1)]
+        return op, [ctx["quotes"][i] for i in ctx["lists"][int(m.group(2))]]
+    m = re.search(r"\b(containsany|notin|in)_empty\b", a)
+    if m:
+        op = {"containsany": "contains_any", "notin": "not_in", "in": "in"}[m.group(1)]
+        return op, []
+    return None
+
+
+def str_cmp(a, ctx):
+    """eq/neq with a quoted string -> (op, str)"""
+    s = quoted(a, ctx)
+    if s is None:
+        return None
+    if has(a, r"is\s+not\s+equal\s+to", r"something\s+other\s+than", r"\bis\s+not\b", r"\bnot\s+equal"):
+        return "neq", s
+    return "eq", s
+
+
+def numeric_leaf(fact, a, require=True):
+    c = num_cmp(a)
+    if not c:
+        if has(a, r"missing"):
+            return leaf(fact, "is_missing")
+        if require:
+            raise Fail("no numeric comparator: " + a)
+        return None
+    return leaf(fact, c[0], c[1])
+
+
+def resolve_atom(a, ctx):
+    a = re.sub(r"\s+", " ", a.strip())
+    a = re.sub(r"\bpercent(?:age)?\b|%", " pct ", a)
+    # --- missing
+    if has(a, r"\bismissing\b|\bis missing\b|\bis null\b"):
+        miss = True
+    else:
+        miss = False
+    # --- window / unit extraction
+    W = None
+    mw = re.search(r"(?:in|over|within|during|across)?\s*the\s+(?:last\s+|past\s+|previous\s+|preceding\s+)?(\d+)\s+minutes?(?:\s+(?:before|prior\s+to|leading\s+up\s+to)\s+(?:this|the\s+current|it)(?:\s+\w+)?)?", a)
+    if not mw:
+        mw = re.search(r"(?:in|over)\s+(?:the\s+)?(?:last|past|previous)\s+(\d+)\s+minutes?", a)
+    if not mw:
+        mw = re.search(r"(\d+)\s+minutes?\s+(?:before|prior\s+to)\s+(?:this|the\s+current)(?:\s+\w+)?", a)
+    if mw and not re.search(r"minutes?\s+ago", mw.group(0)):
+        W = int(mw.group(1))
+        a = a[:mw.start()] + " " + a[mw.end():]
+    a = re.sub(r"(\d+)\s+(?:minutes?|days?)\s+ago", r"\1", a)
+    a = re.sub(r"(\d+)\s+days?\s+old", r"\1", a)
+    a = re.sub(r"(\d+)\s+days?\b", r"\1", a)
+    a = re.sub(r"(\d+)\s+times?\b", r"\1", a)
+    a = re.sub(r"\s+", " ", a).strip()
+    inc = has(a, r"\bincthis\b", r"including\s+(?:this|the\s+current)", r"counting\s+(?:this|the\s+current)", r"this\s+one\s+included", r"this\s+(?:one\s+)?also\s+counts", r"\binclusive\b")
+    same_dev = has(a, r"same\s+device|this\s+device|that\s+device|the\s+device|from\s+a\s+device|one\s+device")
+    cnt_word = has(a, r"\bnumber\s+of\b", r"\bcount\b", r"\bhow\s+many\b", r"or\s+more\b", r"at\s+least", r"more\s+than", r"less\s+than", r"or\s+less", r"no\s+more\s+than")
+
+    # ---------------- list / string ops first for free-text fields
+    lc = list_cmp(a, ctx)
+
+    # --- memo
+    if has(a, r"\bmemo\b"):
+        if has(a, r"previous\s+transfer\s+or\s+(?:mfs\s+)?cash-out", r"last\s+transfer\s+or\s+(?:mfs\s+)?cash-out"):
+            f = "f.last_out_memo"
+        elif has(a, r"(?:previous|last|earlier|latest)\s+transfer", r"transfer\s+before"):
+            f = "f.last_memo"
+        else:
+            f = "event.memo"
+        if miss:
+            return leaf(f, "is_missing")
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+        raise Fail("memo atom")
+
+    # --- booleans about the payee
+    if has(a, r"never\s+(?:been\s+)?paid", r"not\s+(?:been\s+)?paid\s+(?:this\s+payee\s+)?before", r"first[- ]time\s+payee", r"\bnew\s+payee", r"payee\s+is\s+new", r"has\s+never\s+paid", r"never\s+paid\s+before"):
+        if has(a, r"\bnot\s+a\s+new\s+payee", r"is\s+not\s+new", r"not\s+a\s+first"):
+            return leaf("counterparty.is_new", "eq", False)
+        if has(a, r"number\s+of|sum\s+of|total|largest"):
+            pass
+        else:
+            if has(a, r"\bpayee\b|\bpaid\b"):
+                return leaf("counterparty.is_new", "eq", True)
+    if has(a, r"(?:has|have)\s+(?:already\s+)?(?:been\s+)?paid\s+(?:this\s+payee\s+)?before", r"previously\s+paid", r"already\s+paid\s+before", r"known\s+payee", r"not\s+(?:a\s+)?first-time", r"paid\s+before") and not has(a, r"never"):
+        return leaf("counterparty.is_new", "eq", False)
+    if has(a, r"confirmed\s+(?:as\s+)?(?:a\s+)?fraud"):
+        return leaf("counterparty.confirmed_fraud", "eq", not has(a, r"\bnot\s+(?:been\s+)?confirmed", r"is\s+not\s+a\s+confirmed", r"hasn't\s+been\s+confirmed"))
+    if has(a, r"home\s+city", r"usual\s+city", r"home\s+geo", r"customer's\s+home", r"home\s+town", r"usual\s+(?:place|location)"):
+        neg = has(a, r"\bnot\b", r"away\s+from", r"outside", r"other\s+than", r"different\s+from", r"differs")
+        return leaf("txn.geo_is_home", "eq", not neg)
+
+    # --- beneficiary / payee days
+    if has(a, r"beneficiary") and has(a, r"added|saved|since"):
+        return numeric_leaf("counterparty.mins_since_beneficiary_add", a)
+    if has(a, r"first\s+paid") and has(a, r"\d"):
+        return numeric_leaf("counterparty.first_seen_days", a)
+
+    # --- device / sim / reset / login recency
+    if has(a, r"\bsim\b"):
+        return numeric_leaf("f.mins_since_sim_swap", a)
+    if has(a, r"password\s+reset|reset\s+(?:was|used)|\breset\b"):
+        if has(a, r"method") and not has(a, r"minutes?\s+since") and quoted(a, ctx) is not None:
+            sc = str_cmp(a, ctx)
+            return leaf("f.last_reset_method", sc[0], sc[1])
+        if miss:
+            return leaf("f.mins_since_reset", "is_missing")
+        return numeric_leaf("f.mins_since_reset", a)
+    if has(a, r"device\s+change|changed\s+(?:the\s+)?device|moved\s+the\s+account") and not has(a, r"\bnew\s+device\s+(?:id\s+)?is\s+q"):
+        if has(a, r"new\s+device") and quoted(a, ctx) is not None:
+            sc = str_cmp(a, ctx)
+            return leaf("f.new_device", sc[0], sc[1])
+        if miss:
+            return leaf("f.mins_since_device_change", "is_missing")
+        return numeric_leaf("f.mins_since_device_change", a)
+    if has(a, r"new\s+device") and quoted(a, ctx) is not None:
+        sc = str_cmp(a, ctx)
+        return leaf("f.new_device", sc[0], sc[1])
+
+    # --- failed logins
+    if has(a, r"fail(?:ed)?\s+(?:to\s+)?log\s*in", r"failed\s+log\s*ins?", r"failed\s+login", r"unsuccessful\s+log"):
+        if has(a, r"minutes?\s+since", r"last\s+failed", r"latest\s+failed", r"most\s+recent\s+failed", r"previous\s+failed") and W is None:
+            if miss:
+                return leaf("f.mins_since_fail", "is_missing")
+            return numeric_leaf("f.mins_since_fail", a)
+        if same_dev or has(a, r"\bdevice\b"):
+            return numeric_leaf("f.dev_fail_30m", a)
+        if W == 25:
+            return numeric_leaf("f.failed_25m", a)
+        if W in (20, 30, 45, 60):
+            return numeric_leaf(f"f.failed_logins_{W}m", a)
+        return numeric_leaf("x.undefined", a)
+    if has(a, r"successful\s+log\s*in", r"last\s+login", r"last\s+log\s+in", r"logged\s+in\s+successfully"):
+        if miss:
+            return leaf("f.mins_since_login", "is_missing")
+        return numeric_leaf("f.mins_since_login", a)
+    if has(a, r"different\s+devices", r"distinct\s+devices", r"number\s+of\s+devices"):
+        return numeric_leaf("f.devices_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
+    if has(a, r"different\s+(?:customers|people|users)", r"distinct\s+customers"):
+        return numeric_leaf("f.dev_people_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
+
+    # --- different agents / payers
+    if has(a, r"different\s+(?:mfs\s+)?agents", r"distinct\s+agents"):
+        return numeric_leaf("f.agents_90m", a) if W == 90 else numeric_leaf("x.undefined", a)
+    if has(a, r"different\s+(?:accounts|senders|customers)", r"distinct\s+(?:accounts|senders)", r"number\s+of\s+(?:accounts|senders)") and has(a, r"payee|same\s+account|beneficiary|sent\s+money|sending|received"):
+        if W == 30 and inc:
+            return numeric_leaf("f.cp_senders_30m", a)
+        if W == 15 and inc:
+            return numeric_leaf("f.senders_15m", a)
+        if W == 60 and inc:
+            return numeric_leaf("f.senders_to_cp_60m", a)
+        if W == 60:
+            return numeric_leaf("f.payers_60m", a)
+        return numeric_leaf("x.undefined", a)
+
+    # --- card
+    if has(a, r"\bcard\b") and not has(a, r"card\s+is\s+q", r"card\s+id") and has(a, r"payments?|txn|transactions?|charges?"):
+        if has(a, r"largest|biggest|highest|maximum|max\b"):
+            if W == 30 and not inc:
+                return numeric_leaf("f.card_max_30m", a)
+            if W == 120:
+                return numeric_leaf("f.card_max_120m", a)
+            return numeric_leaf("x.undefined", a)
+        if has(a, r"\b100\b") or has(a, r"small"):
+            b = re.sub(r"(?:of\s+)?100\s+(?:or\s+less)", " ", a)
+            return numeric_leaf("f.small_card_10m", b) if W == 10 else numeric_leaf("x.undefined", b)
+        names = {5: "f.card_cnt_5m", 10: "f.card_count_10m", 15: "f.card_txn_15m", 30: "f.card_30m"}
+        if W in names:
+            return numeric_leaf(names[W], a)
+        if W is not None:
+            return numeric_leaf("x.undefined", a)
+
+    # --- bills / cash-outs / transfers by window
+    if has(a, r"bill\s+payments?") and not has(a, r"outpay") and W is not None:
+        return numeric_leaf("f.bills_20m", a) if W == 20 else numeric_leaf("x.undefined", a)
+    if has(a, r"cash-outs?") and W is not None and not has(a, r"outpay"):
+        if has(a, r"largest|biggest|highest|maximum"):
+            return numeric_leaf("f.cash_max_45m", a) if W == 45 else numeric_leaf("x.undefined", a)
+        if has(a, r"same\s+customer|customer\b") and not has(a, r"same\s+account"):
+            return numeric_leaf("f.cash_count_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
+        return numeric_leaf("f.cashouts_10m", a) if W == 10 else numeric_leaf("x.undefined", a)
+    if has(a, r"largest|biggest|highest|maximum") and has(a, r"transfer"):
+        return numeric_leaf("f.tr_max_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
+    if has(a, r"\b10000\b") and W is not None and has(a, r"device"):
+        b = re.sub(r"(?:of\s+)?10000\s+or\s+more", " ", a)
+        return numeric_leaf("f.dev_big_60m", b) if W == 60 else numeric_leaf("x.undefined", b)
+    if has(a, r"\b(?:sum|total)\b") and has(a, r"transfers?\s+(?:and|or)\s+logins?", r"customer") and not has(a, r"outpay") and W is not None:
+        return numeric_leaf("f.cust_amt_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
+
+    # --- outgoing payments
+    if has(a, r"outpay"):
+        if has(a, r"minutes?\s+since", r"since\s+the\s+(?:last|previous|latest)", r"(?:last|previous|latest)\s+outpay") and W is None:
+            if miss:
+                return leaf("f.mins_since_out", "is_missing")
+            return numeric_leaf("f.mins_since_out", a)
+        if has(a, r"\bsum\b", r"\btotal\b", r"amount\s+of", r"worth"):
+            if has(a, r"first[- ]time|never\s+paid|new\s+payee") and W == 90:
+                return numeric_leaf("f.out_new_sum_90m", a)
+            if inc and W == 30:
+                return numeric_leaf("f.out_sum_30m_inc", a)
+            if W in (15, 30, 60, 90):
+                return numeric_leaf(f"f.out_sum_{W}m", a)
+            return numeric_leaf("x.undefined", a)
+        if W in (10, 15, 20, 25, 30):
+            return numeric_leaf(f"f.out_count_{W}m", a)
+        if W == 60:
+            return numeric_leaf("f.out_cnt_60m", a)
+        return numeric_leaf("x.undefined", a)
+
+    # --- built-ins
+    if has(a, r"\bpct\b") and has(a, r"average|monthly|avg"):
+        return numeric_leaf("txn.amount_pct_of_monthly_avg", a)
+    if has(a, r"\bbalance\b|could\s+still\s+spend|available\s+funds"):
+        return numeric_leaf("account.balance", a)
+    if has(a, r"\bhour\b|o'clock"):
+        return numeric_leaf("txn.hour", a)
+
+    # --- customer profile
+    if has(a, r"age\s+band", r"\baged\b") and not has(a, r"account\s+age"):
+        m = re.search(r"(?:aged|age\s+band(?:\s+is)?)\s+(\d+)\s*-\s*(\d+)", a)
+        if m:
+            return leaf("event.customer.age_band", "eq", f"{m.group(1)}-{m.group(2)}")
+        if has(a, r"\b60\s+or\s+more", r"60\+", r"\b60\s+or\s+over", r"\b60\s+and\s+(?:above|over)"):
+            return leaf("event.customer.age_band", "eq", "60+")
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf("event.customer.age_band", sc[0], sc[1])
+        raise Fail("age band")
+    if has(a, r"account\s+(?:is|was|has\s+been)?\s*(?:opened|open)", r"account\s+age", r"opened\s+\d+"):
+        return numeric_leaf("event.customer.account_age_days", a)
+    if has(a, r"last\s+active", r"inactive", r"was\s+last\s+active"):
+        return numeric_leaf("event.customer.last_active_days", a)
+    if has(a, r"average\s+monthly"):
+        return numeric_leaf("event.customer.avg_monthly_out", a)
+    seg = None
+    for w, v in SEGMENTS:
+        if re.search(r"\b" + w, a):
+            seg = v
+            break
+    if seg and (has(a, r"segment", r"customers?\b", r"\bis\s+" + seg.lower().split("_")[0])):
+        if lc:
+            return leaf("event.customer.segment", lc[0], lc[1])
+        neg = has(a, r"\bnot\b", r"something\s+other\s+than")
+        return leaf("event.customer.segment", "neq" if neg else "eq", seg)
+    if has(a, r"segment"):
+        if lc:
+            return leaf("event.customer.segment", lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf("event.customer.segment", sc[0], sc[1])
+    if has(a, r"home\s+(?:city|geo|district)"):
+        sc = str_cmp(a, ctx)
+        if lc:
+            return leaf("event.customer.home_geo", lc[0], lc[1])
+        if sc:
+            return leaf("event.customer.home_geo", sc[0], sc[1])
+
+    # --- payment attributes
+    rails = [v for k, v in ENUM_RAILS.items() if re.search(r"\b" + k + r"\b", a)]
+    if rails and has(a, r"rail", r"sent\s+(?:by|over|through|via|on)", r"via\b", r"transfer"):
+        neg = has(a, r"\bnot\b", r"something\s+other\s+than", r"other\s+than")
+        return leaf("event.rail", "neq" if neg else "eq", rails[0])
+    if has(a, r"\brail\b"):
+        if lc:
+            return leaf("event.rail", lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf("event.rail", sc[0], sc[1])
+    if has(a, r"entry\s+mode", r"used\s+online", r"made\s+online", r"online\s+card", r"point\s+of\s+sale", r"\bpos\b", r"card\s+was\s+used\s+online", r"\bonline\b"):
+        pos = has(a, r"point\s+of\s+sale", r"\bpos\b", r"in\s+person", r"in-store")
+        sc = str_cmp(a, ctx) if has(a, r"entry\s+mode") else None
+        if sc:
+            return leaf("event.entry_mode", sc[0], sc[1])
+        neg = has(a, r"\bnot\b")
+        return leaf("event.entry_mode", "neq" if neg else "eq", "POS" if pos else "ONLINE")
+    for kw, f in (("merchant\\W+s?\\s*(?:country)", "event.merchant.country"), ("merchant\\W+s?\\s*categor", "event.merchant.category"),
+                  ("merchant\\W+s?\\s*id", "event.merchant.id")):
+        pass
+    if has(a, r"merchant") or has(a, r"\bcategory\b", r"\bcountry\b"):
+        if has(a, r"countr"):
+            f = "event.source_country" if has(a, r"remittance|source\s+country|sent\s+from") else "event.merchant.country"
+        elif has(a, r"categor"):
+            f = "event.biller_category" if has(a, r"bill") else "event.merchant.category"
+        else:
+            f = "event.merchant.id"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+        raise Fail("merchant atom")
+    if has(a, r"biller\s+categor", r"\bbill\b.*\bq\d"):
+        f = "event.biller_category"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"source\s+country", r"remittance.*from", r"sent\s+from\s+(?:the\s+)?country"):
+        f = "event.source_country"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"\bsalary\b.*\bsource|\bsource\b|paid\s+by"):
+        f = "event.source"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"\bagent\b"):
+        f = "event.agent_id"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"payee'?s?\s+bank", r"counterparty\s+bank", r"bank\s+is\s+q"):
+        f = "event.counterparty.bank"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"payee'?s?\s+name", r"payee\s+is\s+named"):
+        f = "event.counterparty.name"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"payee'?s?\s+account", r"payee\s+account", r"recipient\s+account", r"sent\s+to\s+(?:the\s+)?account"):
+        f = "event.counterparty.account_id"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"\bdevice\b"):
+        f = "event.device_id"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"\bcard\s+(?:id\s+)?is\s+q", r"card\s+id"):
+        f = "event.card_id"
+        sc = str_cmp(a, ctx)
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"\bgeo\b", r"\bcity\b", r"\blocation\b", r"made\s+from\s+q", r"made\s+in\s+q"):
+        f = "event.geo"
+        if lc:
+            return leaf(f, lc[0], lc[1])
+        sc = str_cmp(a, ctx)
+        if sc:
+            return leaf(f, sc[0], sc[1])
+    if has(a, r"\bamount\b", r"\bworth\b", r"is\s+for\s+\d", r"payment\s+is\s+(?:for\s+)?\d"):
+        return numeric_leaf("event.amount", a)
+    # --- event type
+    for w, v in TYPES:
+        if re.search(r"^(?:it(?:'s|\s+is)|this\s+is|the\s+event\s+is|the\s+payment\s+is)\s+(?:an?\s+)?" + re.escape(w) + r"s?$", a):
+            return leaf("event.type", "eq", v)
+        if re.search(r"^(?:it(?:'s|\s+is)|this\s+is|the\s+event\s+is)\s+not\s+(?:an?\s+)?" + re.escape(w) + r"s?$", a):
+            return leaf("event.type", "neq", v)
+    # --- unknown concepts: the desk may deliberately mention things the table lacks
+    if has(a, r"risk\s+score", r"\bscore\b", r"fraud\s+probability", r"\bvelocity\b", r"credit\s+(?:limit|score)"):
+        c = num_cmp(a)
+        if c:
+            return leaf("x.undefined", c[0], c[1])
+        if miss:
+            return leaf("x.undefined", "is_missing")
+    raise Fail("unrecognised atom: " + a)
+
+
+def parse_condition(text):
+    t, quotes, lists = prep(text)
+    toks = tokenize(t)
+    ctx = {"quotes": quotes, "lists": lists}
+    p = P(toks, ctx)
+    node = p.seq()
+    if p.i != len(toks):
+        raise Fail("trailing tokens: " + " ".join(toks[p.i:]))
+    return node
