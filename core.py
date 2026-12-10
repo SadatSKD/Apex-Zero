@@ -12,6 +12,7 @@ Money pipeline for an outgoing event:
   -> update balances/holds -> ledger history.
 """
 import asyncio
+import time
 import hashlib
 import json
 import sys
@@ -58,6 +59,8 @@ class Entry:
 
     def __init__(self, ev, info, h):
         self.ev, self.info, self.h = ev, info, h
+        # When this event reached us: a gap it reveals is measured from here, not from "now".
+        self.arrived = time.monotonic()
         # Multiple concurrent deliveries of the same seq all await this entry.
         self.futs = []
 
@@ -192,16 +195,21 @@ async def drain(s):
 
 
 def arm_timer(s):
-    """Start/stop the gap timer based on whether the next seq is missing."""
+    """Start/stop the gap timer based on whether the next seq is missing.
+
+    The deadline is the arrival time of the earliest buffered event (which is what revealed the
+    gap) plus the gap timeout, so consecutive separated gaps are given up together after one
+    gap timeout instead of stacking up one timeout after another (that would break the 8 s limit).
+    """
     if s.buffer and s.next_expected not in s.buffer:
-        # There are events waiting, but the immediate next seq is absent:
-        # give it `gap` seconds to arrive. Reuse an equivalent running timer.
+        first = min(e.arrived for e in s.buffer.values())
+        delay = max(0.0, first + s.gap - time.monotonic())
         if s.timer is not None and s.timer_for == s.next_expected:
             return
         if s.timer is not None:
             s.timer.cancel()
         s.timer_for = s.next_expected
-        s.timer = asyncio.get_running_loop().call_later(s.gap, on_gap, s, s.next_expected)
+        s.timer = asyncio.get_running_loop().call_later(delay, on_gap, s, s.next_expected)
     else:
         # Nothing is waiting on a gap; make sure no stale timer fires.
         if s.timer is not None:

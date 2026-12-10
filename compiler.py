@@ -225,6 +225,7 @@ def lint(text, cond):
     errs = []
     ints, strs = set(), set()
     _values(cond, ints, strs)
+    text_for_numbers = re.sub(r"(?<=\d)[, ](?=\d{3}(?!\d))", "", text)
     # Quoted spans from the original rule text.
     quoted = re.findall(r'["“]([^"“”]*)["”]', text)
     for q in quoted:
@@ -232,7 +233,7 @@ def lint(text, cond):
             errs.append(f'quoted text "{q}" from the rule is not used as a value')
     # Numbers outside quotes (lookbehind avoids matching the digits in names
     # like f.out_sum_30m, which are not written in the rule prose).
-    body = re.sub(r'["“][^"“”]*["”]', " ", text)
+    body = re.sub(r'["“][^"“”]*["”]', " ", text_for_numbers)
     for m in re.finditer(r"(?<![\w.])-?\d+", body):
         n = int(m.group(0))
         if abs(n) not in ints and n not in ints and not any(str(abs(n)) in s for s in strs):

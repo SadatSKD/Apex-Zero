@@ -51,7 +51,10 @@ def prep(text):
     tokens whose indices are kept in `lists`. Everything is lowercased.
     """
     # Normalize curly apostrophes to straight ones.
-    t = text.replace("’", "'").replace("‘", "'")
+    t = text.replace("’", "'").replace("‘", "'").replace("৳", " ")
+    # "50,000" / "50 000" style separators inside numbers (the desk never writes them, a cunning sender might).
+    t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t)
+    t = re.sub(r"(?<=\d) (?=\d{3}(?!\d))", "", t)
     quotes = []
 
     def q(m):
@@ -233,6 +236,9 @@ class P:
             items = [self.item()]
             while True:
                 r = self.sep()
+                if r and ";" in self.t[self.i:r[1]]:
+                    # A semicolon closes the group: it belongs to an enclosing "all/any of these" list.
+                    break
                 if r and r[0] == "or":
                     self.i = r[1]
                     items.append(self.item())
@@ -330,6 +336,14 @@ CMPS = [
     (r"(-?\d+)\s+or\s+more", "gte"), (r"at\s+least\s+(-?\d+)", "gte"),
     (r"(-?\d+)\s+or\s+less", "lte"), (r"no\s+more\s+than\s+(-?\d+)", "lte"), (r"at\s+most\s+(-?\d+)", "lte"),
     (r"more\s+than\s+(-?\d+)", "gt"), (r"less\s+than\s+(-?\d+)", "lt"),
+    # Outside the desk's published wording, but unambiguous: accept rather than fail.
+    (r"(?:over|above|exceeds?|greater\s+than)\s+(-?\d+)", "gt"), (r"(?:under|below)\s+(-?\d+)", "lt"),
+    (r"up\s+to\s+(-?\d+)", "lte"),
+    # Negated comparators (the whole phrase wins over the comparator nested inside it).
+    (r"(?:no|not)\s+less\s+than\s+(-?\d+)", "gte"), (r"not\s+(?:more\s+than|over|above|exceed(?:ing)?)\s+(-?\d+)", "lte"),
+    (r"not\s+(?:below|under)\s+(-?\d+)", "gte"),
+    (r"not\s+at\s+least\s+(-?\d+)", "lt"), (r"not\s+at\s+most\s+(-?\d+)", "gt"),
+    (r"not\s+(-?\d+)\s+or\s+more", "lt"), (r"not\s+(-?\d+)\s+or\s+less", "gt"),
     (r"(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than|does\s+not\s+equal)\s+(?:the\s+number\s+)?(-?\d+)", "neq"),
     (r"(?:equals|equal\s+to|is\s+exactly|is|was|=)\s+(?:the\s+number\s+)?(-?\d+)\b", "eq"),
 ]
@@ -341,12 +355,17 @@ def num_cmp(a):
     Handles explicit comparators plus zero-phrasings such as "no cash-outs"
     (which mean == 0, not "missing").
     """
-    best = None
+    found = []
     for pat, op in CMPS:
         for m in re.finditer(pat, a):
-            # Right-most match wins: the comparator nearest the number.
-            if best is None or m.start() > best[0]:
-                best = (m.start(), op, int(m.group(1)))
+            found.append((m.start(), m.end(), op, int(m.group(1))))
+    # A match nested inside a longer one is only a piece of it ("more than" inside "not more than").
+    found = [f for f in found if not any(g is not f and g[0] <= f[0] and g[1] >= f[1] and (g[1] - g[0]) > (f[1] - f[0]) for g in found)]
+    best = None
+    for st, _e, op, v in found:
+        # Right-most match wins: the comparator nearest the number.
+        if best is None or st > best[0]:
+            best = (st, op, v)
     if not best:
         # Natural-language zero: "no X", "hasn't made any", "zero" ...
         if re.search(r"\bno\s+outpay|\bnot\s+(?:made|sent)\s+any|\bnone\b|\bhasn't\s+(?:made|sent)|\bzero\b|\bno\s+(?:card|failed|bill|mfs|cash)", a):
