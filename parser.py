@@ -498,7 +498,7 @@ def _resolve_core(a, ctx):
         if sc:
             return leaf("event.customer.age_band", sc[0], sc[1])
         raise Fail("age band")
-    if has(a, r"account\s+(?:is|was|has\s+been)?\s*(?:opened|open)", r"account\s+age", r"opened\s+\d+"):
+    if has(a, r"account\s+(?:is|was|has\s+been)?\s*(?:opened|open)", r"account\s+age", r"opened\s+\d+", r"account\s+(?:is|was)\s+\d+", r"account\s+is\s+(?:newer|older)"):
         return numeric_leaf("event.customer.account_age_days", a)
     if has(a, r"last\s+active", r"inactive", r"was\s+last\s+active"):
         return numeric_leaf("event.customer.last_active_days", a)

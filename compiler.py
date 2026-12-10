@@ -15,7 +15,7 @@ from engine import Ruleset
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
 MODELS = [m for m in os.environ.get("GEMINI_MODELS", "gemini-3.5-flash,gemini-3-flash-preview").split(",") if m]
-COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "6.0"))
+COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "4.5"))
 CACHE_PATH = os.environ.get("COMPILE_CACHE", os.path.join(os.path.dirname(__file__), "cache", "compile_cache.json"))
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
