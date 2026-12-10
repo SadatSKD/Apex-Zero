@@ -1,0 +1,30 @@
+Hold it as mule activity and keep checking the rest when the number of different MFS agents among the account's MFS cash-outs in the 90 minutes before this event, counting this one, is 3 or more.
+Hold it as mule activity and keep checking the rest when the account made 2 or more bill payments in the 20 minutes before this one.
+Hold it as card testing and keep checking the rest when the same card made 3 or more card payments in the 30 minutes before this one.
+Hold it as card testing and keep checking the rest when the largest amount among the card payments with the same card in the 120 minutes before this event, counting this one, is 50000 Taka or more.
+Hold it as card testing and keep checking the rest when the largest amount among the earlier card payments with the same card in the 30 minutes before this event is more than 20000 Taka.
+Hold it as mule activity and keep checking the rest when the customer made 4 or more MFS cash-outs in the 60 minutes before this one.
+Hold it as mule activity and keep checking the rest when the largest amount among the account's earlier MFS cash-outs in the 45 minutes before this one is 25000 Taka or more.
+Decline it as mule activity and keep checking the rest when the number of different accounts that sent to the same payee in the 30 minutes before this one, counting this one, is 3 or more.
+Hold it as mule activity and keep checking the rest when the sum of the amounts of the customer's earlier transfers and logins in the 60 minutes before this one is 200000 Taka or more.
+Hold it as an account takeover and keep checking the rest when the same device made 2 or more transfers or MFS cash-outs of 10000 Taka or more in the 60 minutes before this one.
+Hold it as an account takeover and keep checking the rest when the number of different customers who used the same device in the 60 minutes before this event is 3 or more.
+Hold it as an account takeover and keep checking the rest when the customer failed to log in 2 or more times in the 25 minutes before this event.
+Hold it as a social engineering scam and keep checking the rest when the memo of the account's previous transfer contains any of these, ignoring case: "loan", "prize".
+Hold it as a social engineering scam and keep checking the rest when the memo of the account's previous transfer or MFS cash-out contains any of these, ignoring case: "loan".
+Hold it as an account takeover and keep checking the rest when the method of the customer's latest password reset is "CALL_CENTER".
+Hold it as an account takeover and keep checking the rest when the customer's latest device change was 45 minutes ago or less.
+Hold it as an account takeover and keep checking the rest when the new device from the customer's latest device change is "D-99".
+Hold it as mule activity and keep checking the rest when the previous outgoing payment (a transfer, MFS cash-out, card payment or bill payment) from the account was 2 minutes ago or less.
+Hold it as mule activity and keep checking the rest when the sum of the amounts of the outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from the account in the 30 minutes before this one, counting this one, is 90000 Taka or more.
+Hold it as mule activity and keep checking the rest when the sum of the amounts of the earlier transfers from the account to payees never paid before in the 90 minutes before this one is 70000 Taka or more.
+Hold it as mule activity and keep checking the rest when the number of different accounts that sent to the same payee in the 60 minutes before this one, not counting this one, is 2 or more.
+Hold it as mule activity and keep checking the rest when the number of different accounts that sent to the same payee in the 15 minutes before this one, counting this one, is 3 or more.
+Hold it as card testing and keep checking the rest when the same card made 5 or more card payments of 100 Taka or less in the 10 minutes before this one.
+Hold it as mule activity and keep checking the rest when the largest amount among the account's earlier transfers in the 60 minutes before this one is 80000 Taka or more.
+Hold it as an account takeover and keep checking the rest when the customer's account was opened 30 days ago or less and the customer's usual city is "Rajshahi".
+Hold it as an account takeover and keep checking the rest when the device is "D-ff02" and the transaction was made from "Dhaka".
+Hold it as mule activity and keep checking the rest when the payee's bank is "Eastern Bank" and the payee's name contains any of these, ignoring case: "traders".
+Hold it as card testing and keep checking the rest when the merchant's category is one of "GAMBLING", "CRYPTO" and the card was used at a point of sale.
+Hold it as mule activity and keep checking the rest when the MFS agent is "AG-77" and the amount is 15000 Taka or more.
+Hold it as mule activity and keep checking the rest when the customer's average monthly outgoing amount is 0 and the amount is 1 or more.

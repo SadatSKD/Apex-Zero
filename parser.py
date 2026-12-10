@@ -61,6 +61,9 @@ def prep(text):
     t = re.sub(r"\((?:an?\s+)?transfers?,[^)]*\)", " ", t)
     t = re.sub(r"on\s+top\s+of\s+(?:both\s+of\s+|all\s+of\s+)?(?:those|these)(?:\s+(?:two|three|four))?", " ", t)
     t = re.sub(r"\btaka\b|\bbdt\b|\btk\b", " ", t)
+    t = re.sub(r",?\s*(?:not\s+counting|excluding|without\s+counting)\s+(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s*,?", " ", t)
+    t = re.sub(r"transfers?\s+(?:and|or)\s+(?:mfs\s+)?cash-outs?", " transfers_cashouts ", t)
+    t = re.sub(r"(?:transfers?\s+(?:and|or)\s+logins?|logins?\s+(?:and|or)\s+transfers?)", " transfers_logins ", t)
     t = re.sub(r",?\s*(?:counting|including)\s+(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s*,?", " incthis ", t)
     t = re.sub(r"(?:is\s+)?missing\s+or\s+null", " ismissing ", t)
     for pat in OUTCOME_PATS:
@@ -243,6 +246,8 @@ def num_cmp(a):
             if best is None or m.start() > best[0]:
                 best = (m.start(), op, int(m.group(1)))
     if not best:
+        if re.search(r"\bno\s+outpay|\bnot\s+(?:made|sent)\s+any|\bnone\b|\bhasn't\s+(?:made|sent)|\bzero\b|\bno\s+(?:card|failed|bill|mfs|cash)", a):
+            return "eq", 0
         return None
     return best[1], best[2]
 
@@ -291,7 +296,7 @@ def numeric_leaf(fact, a, require=True):
     return leaf(fact, c[0], c[1])
 
 
-def resolve_atom(a, ctx):
+def _resolve_core(a, ctx):
     a = re.sub(r"\s+", " ", a.strip())
     a = re.sub(r"\bpercent(?:age)?\b|%", " pct ", a)
     # --- missing
@@ -323,7 +328,7 @@ def resolve_atom(a, ctx):
 
     # --- memo
     if has(a, r"\bmemo\b"):
-        if has(a, r"previous\s+transfer\s+or\s+(?:mfs\s+)?cash-out", r"last\s+transfer\s+or\s+(?:mfs\s+)?cash-out"):
+        if has(a, r"transfers_cashouts"):
             f = "f.last_out_memo"
         elif has(a, r"(?:previous|last|earlier|latest)\s+transfer", r"transfer\s+before"):
             f = "f.last_memo"
@@ -351,7 +356,7 @@ def resolve_atom(a, ctx):
         return leaf("counterparty.is_new", "eq", False)
     if has(a, r"confirmed\s+(?:as\s+)?(?:a\s+)?fraud"):
         return leaf("counterparty.confirmed_fraud", "eq", not has(a, r"\bnot\s+(?:been\s+)?confirmed", r"is\s+not\s+a\s+confirmed", r"hasn't\s+been\s+confirmed"))
-    if has(a, r"home\s+city", r"usual\s+city", r"home\s+geo", r"customer's\s+home", r"home\s+town", r"usual\s+(?:place|location)"):
+    if has(a, r"home\s+city", r"usual\s+city", r"home\s+geo", r"customer's\s+home", r"home\s+town", r"usual\s+(?:place|location)") and quoted(a, ctx) is None and lc is None:
         neg = has(a, r"\bnot\b", r"away\s+from", r"outside", r"other\s+than", r"different\s+from", r"differs")
         return leaf("txn.geo_is_home", "eq", not neg)
 
@@ -446,10 +451,12 @@ def resolve_atom(a, ctx):
         return numeric_leaf("f.cashouts_10m", a) if W == 10 else numeric_leaf("x.undefined", a)
     if has(a, r"largest|biggest|highest|maximum") and has(a, r"transfer"):
         return numeric_leaf("f.tr_max_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
+    if has(a, r"\b(?:sum|total)\b") and has(a, r"transfers?") and has(a, r"never\s+paid", r"first-time", r"new\s+payees?") and not has(a, r"outpay"):
+        return numeric_leaf("f.out_new_sum_90m", a) if W == 90 else numeric_leaf("x.undefined", a)
     if has(a, r"\b10000\b") and W is not None and has(a, r"device"):
         b = re.sub(r"(?:of\s+)?10000\s+or\s+more", " ", a)
         return numeric_leaf("f.dev_big_60m", b) if W == 60 else numeric_leaf("x.undefined", b)
-    if has(a, r"\b(?:sum|total)\b") and has(a, r"transfers?\s+(?:and|or)\s+logins?", r"customer") and not has(a, r"outpay") and W is not None:
+    if has(a, r"\b(?:sum|total)\b") and has(a, r"transfers_logins") and not has(a, r"outpay") and W is not None:
         return numeric_leaf("f.cust_amt_60m", a) if W == 60 else numeric_leaf("x.undefined", a)
 
     # --- outgoing payments
@@ -513,7 +520,7 @@ def resolve_atom(a, ctx):
         sc = str_cmp(a, ctx)
         if sc:
             return leaf("event.customer.segment", sc[0], sc[1])
-    if has(a, r"home\s+(?:city|geo|district)"):
+    if has(a, r"home\s+(?:city|geo|district)", r"usual\s+(?:city|district|place|location)", r"customer's\s+home"):
         sc = str_cmp(a, ctx)
         if lc:
             return leaf("event.customer.home_geo", lc[0], lc[1])
@@ -651,3 +658,39 @@ def parse_condition(text):
     if p.i != len(toks):
         raise Fail("trailing tokens: " + " ".join(toks[p.i:]))
     return node
+
+
+TYPED = re.compile(r"(is\s+not\s+equal\s+to|is\s+something\s+other\s+than|is\s+equal\s+to|equals|equal\s+to|is)\s+the\s+(number|string)\s+(?:q(\d+)|(-?\d+))")
+TYPED_BOOL = re.compile(r"(is\s+not\s+equal\s+to|is\s+something\s+other\s+than|equals|is\s+equal\s+to)\s+(true|false|null)\b")
+
+
+def resolve_atom(a, ctx):
+    a = re.sub(r"\s+", " ", a.strip())
+    m = TYPED.search(a)
+    if m:
+        neg = m.group(1).startswith(("is not", "is something"))
+        if m.group(2) == "number":
+            val = int(m.group(4) or 0) if m.group(4) is not None else None
+            if val is None:
+                raise Fail("typed number")
+            repl = f" is {val} "
+        else:
+            if m.group(3) is None:
+                raise Fail("typed string")
+            val = ctx["quotes"][int(m.group(3))]
+            repl = f" is q{m.group(3)} is 0 "
+        lf = _resolve_core(a[:m.start()] + repl + a[m.end():], ctx)
+        if "fact" not in lf:
+            raise Fail("typed on group")
+        lf["op"] = "neq" if neg else "eq"
+        lf["value"] = val
+        return lf
+    m = TYPED_BOOL.search(a)
+    if m:
+        neg = m.group(1).startswith(("is not", "is something"))
+        val = {"true": True, "false": False, "null": None}[m.group(2)]
+        lf = _resolve_core(a[:m.start()] + " is 0 " + a[m.end():], ctx)
+        lf["op"] = "neq" if neg else "eq"
+        lf["value"] = val
+        return lf
+    return _resolve_core(a, ctx)
