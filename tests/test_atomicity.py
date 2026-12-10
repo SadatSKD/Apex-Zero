@@ -143,7 +143,7 @@ async def test_rules_update_compile_failure_is_422_keeps_old_rules_and_takes_its
     s = await begin(client, "T8", [HOLD_RULE])
     real = compiler.compile_ruleset
 
-    async def broken(rs):
+    async def broken(rs, budget=None):
         raise RuntimeError("compiler down")
     monkeypatch.setattr(compiler, "compile_ruleset", broken)
     u = update("T8", 2, "22:40:00", [])
@@ -155,7 +155,7 @@ async def test_rules_update_compile_failure_is_422_keeps_old_rules_and_takes_its
 
 
 async def test_session_start_compile_failure_is_422_and_night_runs_on_defaults(client, monkeypatch):
-    async def broken(rs):
+    async def broken(rs, budget=None):
         raise RuntimeError("compiler down")
     monkeypatch.setattr(compiler, "compile_ruleset", broken)
     evs = night("T9")

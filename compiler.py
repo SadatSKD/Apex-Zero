@@ -26,7 +26,7 @@ from engine import Ruleset
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
 MODELS = [m for m in os.environ.get("GEMINI_MODELS", "gemini-3.5-flash,gemini-3-flash-preview").split(",") if m]
 # Total wall-clock budget per ruleset compilation (seconds).
-COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "4.5"))
+COMPILE_DEADLINE = float(os.environ.get("COMPILE_DEADLINE", "4.0"))
 CACHE_PATH = os.environ.get("COMPILE_CACHE", os.path.join(os.path.dirname(__file__), "cache", "compile_cache.json"))
 
 # Operators allowed in a normalized condition tree.
@@ -267,22 +267,26 @@ def _semaphore():
 async def _attempt(model, text, errors, deadline, per_try=5.0):
     """One translation attempt with up to 3 retries on transient errors.
 
-    Returns (condition, lint_errors). Raises asyncio.TimeoutError when the
-    overall deadline is too close, and RuntimeError when quota/rate limits
-    persist.
+    Returns (condition, lint_errors). Raises asyncio.TimeoutError when the overall deadline is too close
+    (including time spent queueing for a free LLM slot), and RuntimeError when quota/rate limits persist.
     """
+    global _llm_off_until
     for k in range(3):
-        # Keep a small safety margin below the deadline.
         left = deadline - time.monotonic()
         if left < 0.4:
             raise asyncio.TimeoutError()
+        sem = _semaphore()
+        # Waiting for a free slot is part of the compilation time, not extra time.
+        await asyncio.wait_for(sem.acquire(), left - 0.3)
         try:
-            async with _semaphore():
-                # wait_for guards against a hung request even if httpx is slow.
-                data = await asyncio.wait_for(
-                    gemini(model, P.user_msg(text, errors), min(per_try, left)), min(per_try, left) + 0.5)
+            # The budget is recomputed AFTER queueing: the pre-queue value is stale.
+            left = deadline - time.monotonic()
+            if left < 0.4:
+                raise asyncio.TimeoutError()
+            t = min(per_try, left)
+            # Hard cap: the call can never outlive the deadline (no extra slack on top).
+            data = await asyncio.wait_for(gemini(model, P.user_msg(text, errors), t), t)
         except httpx.HTTPStatusError as e:
-            global _llm_off_until
             if e.response.status_code == 429 and "PerDay" in e.response.text:
                 # Daily quota exhausted: disable the LLM path for a while.
                 _llm_off_until = time.monotonic() + 1800
@@ -292,6 +296,8 @@ async def _attempt(model, text, errors, deadline, per_try=5.0):
                 await asyncio.sleep(min(0.6 * (k + 1), max(0.0, deadline - time.monotonic() - 0.4)))
                 continue
             raise
+        finally:
+            sem.release()
         # Accept either {"when": ...} or a bare condition object.
         cond = norm_cond(data["when"] if isinstance(data, dict) and "when" in data else data)
         return cond, lint(text, cond)
@@ -352,7 +358,14 @@ async def compile_rule(rule, deadline):
     # 2) cached / fresh LLM translation
     cond = _cache.get(key)
     if cond is None:
-        cond = await llm_condition(text, deadline)
+        remaining = deadline - time.monotonic()
+        if remaining > 0.5:
+            try:
+                # Hard bound for the whole LLM stage of this rule (queueing + calls + retries).
+                cond = await asyncio.wait_for(llm_condition(text, deadline), remaining)
+            except asyncio.TimeoutError:
+                log("LLM stage timed out for rule", rule["id"], "-> offline salvage")
+                cond = None
         if cond is not None:
             # Cache only LLM results (the deterministic parser is already fast).
             _cache[key] = cond
@@ -370,12 +383,24 @@ async def compile_rule(rule, deadline):
         return None
 
 
-async def compile_ruleset(rs):
-    """Compile all enabled rules of a ruleset concurrently within one deadline."""
-    deadline = time.monotonic() + COMPILE_DEADLINE
+async def compile_ruleset(rs, budget=None):
+    """Compile all enabled rules of a ruleset concurrently within one hard deadline.
+
+    `budget` (seconds) is how much of the request's time is left for compiling; it is capped by
+    COMPILE_DEADLINE.  Every rule is readable offline (parser, then salvage), so running out of time only
+    means the LLM is skipped - the ruleset that comes back is always complete, never partial.
+    """
+    limit = COMPILE_DEADLINE if budget is None else max(0.0, min(COMPILE_DEADLINE, budget))
+    deadline = time.monotonic() + limit
     enabled = [r for r in rs["rules"] if r.get("enabled") is True]
-    # return_exceptions=True: one bad rule never aborts the whole ruleset.
-    results = await asyncio.gather(*[compile_rule(r, deadline) for r in enabled], return_exceptions=True)
+    try:
+        # return_exceptions=True: one bad rule never aborts the whole ruleset.
+        results = await asyncio.wait_for(
+            asyncio.gather(*[compile_rule(r, deadline) for r in enabled], return_exceptions=True), limit + 0.5)
+    except asyncio.TimeoutError:
+        # Last-resort guard (should not happen: every rule has its own bound): offline only, instant.
+        log("compile deadline guard fired; compiling offline")
+        results = await asyncio.gather(*[compile_rule(r, 0.0) for r in enabled], return_exceptions=True)
     compiled = []
     for r, res in zip(enabled, results):
         # Drop rules that failed to compile (they simply never fire).

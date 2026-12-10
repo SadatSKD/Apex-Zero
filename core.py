@@ -263,6 +263,17 @@ def on_gap(s, ne):
 
 
 # ------------------------------------------------------------------ processing
+# A /decide request must be answered within 8 s; leave margin for processing and the network.
+REQUEST_BUDGET = 6.5
+
+
+def compile_budget(s, ent):
+    """Seconds left for compiling rules: what remains of the request budget after waiting in the buffer
+    (gap waits, queueing) - measured from the OLDEST request that is waiting behind this event."""
+    oldest = min([ent.arrived] + [e.arrived for e in s.buffer.values()])
+    return max(0.0, REQUEST_BUDGET - (time.monotonic() - oldest))
+
+
 async def process(s, ent):
     """Apply one in-order event to the session and build its response body."""
     ev, info = ent.ev, ent.info
@@ -271,7 +282,7 @@ async def process(s, ent):
     rec = build_rec(ev, seq, info["ts"], info["date"], info["hour"])
     if typ == "SESSION_START":
         try:
-            s.ruleset = await compiler.compile_ruleset(ev["config"]["rules"])
+            s.ruleset = await compiler.compile_ruleset(ev["config"]["rules"], budget=compile_budget(s, ent))
         except Exception as e:
             # Rule Language 1.8: the night exists, without rules (the default applies); answer 422.
             jlog("compile_failed", session_id=s.sid, seq=seq, type=typ, error=type(e).__name__, message=str(e)[:300])
@@ -280,7 +291,7 @@ async def process(s, ent):
         return 200, dict(ACK)
     if typ == "RULES_UPDATE":
         try:
-            s.ruleset = await compiler.compile_ruleset(ev["rules"])
+            s.ruleset = await compiler.compile_ruleset(ev["rules"], budget=compile_budget(s, ent))
         except Exception as e:
             # The previous ruleset stays in force; the event still takes its seq and replays the same 422.
             jlog("compile_failed", session_id=s.sid, seq=seq, type=typ, error=type(e).__name__, message=str(e)[:300])
