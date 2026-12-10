@@ -222,7 +222,16 @@ class P:
         if not words:
             raise Fail("empty atom")
         self.i = j
-        return resolve_atom(" ".join(words), self.ctx)
+        try:
+            return resolve_atom(" ".join(words), self.ctx)
+        except Fail:
+            if self.ctx.get("salvage"):
+                txt = " ".join(words)
+                self.ctx.setdefault("unparsed", []).append(txt)
+                if re.search(r"\bismissing\b|\bis missing\b", txt):
+                    return {"fact": "x.unparsed", "op": "is_missing", "value": None}
+                return {"fact": "x.unparsed", "op": "eq", "value": "\x00unparsed"}
+            raise
 
 
 # ---------------------------------------------------------------- atoms
@@ -663,14 +672,16 @@ def _resolve_core(a, ctx):
     raise Fail("unrecognised atom: " + a)
 
 
-def parse_condition(text):
+def parse_condition(text, salvage=False, report=None):
     t, quotes, lists = prep(text)
     toks = tokenize(t)
-    ctx = {"quotes": quotes, "lists": lists}
+    ctx = {"quotes": quotes, "lists": lists, "salvage": salvage}
     p = P(toks, ctx)
     node = p.seq()
     if p.i != len(toks):
         raise Fail("trailing tokens: " + " ".join(toks[p.i:]))
+    if report is not None:
+        report.extend(ctx.get("unparsed", []))
     return node
 
 

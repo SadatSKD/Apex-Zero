@@ -268,6 +268,15 @@ async def compile_rule(rule, deadline):
             cond = None
         if cond is None:
             cond = await llm_condition(text, deadline)
+        if cond is None:
+            try:
+                rep = []
+                cond = norm_cond(PS.parse_condition(text, salvage=True, report=rep))
+                log("SALVAGED rule with unreadable clauses:", rep)
+                return {"id": rule["id"], "priority": rule["priority"], "when": cond, "then": then, "stop": stop}
+            except Exception as e:
+                log("salvage failed", repr(e)[:100])
+                cond = None
         if cond is not None:
             _cache[key] = cond
             save_cache()
