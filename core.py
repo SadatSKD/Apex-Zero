@@ -21,7 +21,7 @@ import compiler
 import engine
 from engine import Ruleset
 from features import build_rec
-from validate import (VErr, validate_envelope, validate_fields, MONEY, MONEY_IN)
+from validate import (VErr, canonical, validate_envelope, validate_fields, MONEY, MONEY_IN)
 
 # Global in-memory registry: session_id -> Session. Single-worker by design.
 SESSIONS = {}
@@ -35,15 +35,14 @@ def log(*a):
 
 
 def payload_hash(o):
-    """Canonical hash of a delivery, excluding `received_at`.
+    """Canonical hash of a delivery's *business* content.
 
-    Used to distinguish a true duplicate (same hash -> replay the response)
-    from a conflicting resend of the same seq (different hash -> 409). The
-    transport-level `received_at` field is not part of the business payload,
-    so it must be ignored.
+    Only fields of the API contract take part (validate.canonical): `received_at` (transport) and any
+    unknown field, top level or nested, are ignored, so a duplicate that differs only in those replays
+    the stored response instead of failing with PAYLOAD_MISMATCH.  Any real contract field that differs
+    gives a different hash and therefore 409 PAYLOAD_MISMATCH.
     """
-    d = {k: v for k, v in o.items() if k != "received_at"}
-    return hashlib.sha1(json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha1(json.dumps(canonical(o), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
 class Hold:

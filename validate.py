@@ -296,3 +296,61 @@ def validate_fields(o, typ, session):
             if typ == "TRANSFER" and o["rail"] == "INTERNAL":
                 if o["counterparty"]["account_id"] not in session.balances:
                     raise VErr(400, "UNKNOWN_ACCOUNT")
+
+
+# ---------------------------------------------------------------- contract (Problem Statement 7.2-7.7)
+# What an event is *made of*.  Anything not listed here is outside the API contract and is ignored
+# everywhere, including when two deliveries of one seq are compared for idempotency.
+# Schema language: None = scalar value, dict = nested object, [dict] = list of objects.
+_CUSTOMER = {"id": None, "segment": None, "age_band": None, "account_age_days": None,
+             "last_active_days": None, "avg_monthly_out": None, "home_geo": None}
+_COUNTERPARTY = {"account_id": None, "bank": None, "name": None, "first_seen": None}
+_BENEFICIARY = {"account_id": None, "bank": None, "name": None}
+_MERCHANT = {"id": None, "category": None, "country": None}
+_RULESET = {"version": None, "default": {"decision": None, "reason": None},
+            "rules": [{"id": None, "priority": None, "enabled": None, "text": None}]}
+_ENVELOPE = {"session_id": None, "seq": None, "type": None, "ts": None}   # received_at is transport, never compared
+CONTRACT = {
+    "SESSION_START": {"config": {"night_start": None, "night_end": None, "hold_capacity_per_hour": None,
+                                 "gap_timeout_ms": None,
+                                 "accounts": [{"account_id": None, "customer_id": None, "balance": None}],
+                                 "rules": _RULESET}},
+    "SESSION_END": {},
+    "RULES_UPDATE": {"rules": _RULESET},
+    "ANALYST_VERDICT": {"ref_seq": None, "verdict": None},
+    "BENEFICIARY_ADD": {"customer": _CUSTOMER, "beneficiary": _BENEFICIARY},
+    "DEVICE_CHANGE": {"customer": _CUSTOMER, "old_device_id": None, "new_device_id": None},
+    "LOGIN": {"customer": _CUSTOMER, "device_id": None, "geo": None, "success": None},
+    "PASSWORD_RESET": {"customer": _CUSTOMER, "device_id": None, "method": None},
+    "SIM_SWAP": {"customer": _CUSTOMER},
+    "SALARY_CREDIT": {"customer": _CUSTOMER, "account_id": None, "amount": None, "source": None},
+    "REMITTANCE_IN": {"customer": _CUSTOMER, "account_id": None, "amount": None, "source_country": None},
+    "BILL_PAY": {"customer": _CUSTOMER, "account_id": None, "amount": None, "biller_category": None},
+    "CARD_TXN": {"customer": _CUSTOMER, "account_id": None, "amount": None, "card_id": None,
+                 "merchant": _MERCHANT, "entry_mode": None},
+    "MFS_CASHOUT": {"customer": _CUSTOMER, "account_id": None, "amount": None, "agent_id": None, "geo": None,
+                    "memo": None},
+    "TRANSFER": {"customer": _CUSTOMER, "account_id": None, "amount": None, "rail": None, "device_id": None,
+                 "geo": None, "counterparty": _COUNTERPARTY, "memo": None},
+}
+
+
+def _project(v, schema):
+    """Keep only the contract fields of `v`, recursively (a missing optional field and null are the same)."""
+    if isinstance(schema, dict):
+        if not isinstance(v, dict):
+            return v
+        return {k: _project(v[k], sub) for k, sub in schema.items() if k in v and not (k == "memo" and v[k] is None)}
+    if isinstance(schema, list):
+        if not isinstance(v, list):
+            return v
+        return [_project(x, schema[0]) for x in v]
+    return v
+
+
+def canonical(o):
+    """The contract-only form of a validated event: what duplicate detection compares.
+
+    received_at and every field outside the contract (top level or nested) are dropped.
+    """
+    return _project(o, {**_ENVELOPE, **CONTRACT[o["type"]]})
