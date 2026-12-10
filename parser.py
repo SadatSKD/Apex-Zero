@@ -9,6 +9,7 @@ separators, P recursively parses the boolean structure, and resolve_atom()
 maps one leaf phrase onto a fact/op/value triple.
 """
 import re
+from features import FEATS
 
 
 class Fail(Exception):
@@ -96,8 +97,10 @@ def prep(text):
     t = re.sub(r"on\s+top\s+of\s+(?:both\s+of\s+|all\s+of\s+)?(?:those|these)(?:\s+(?:two|three|four))?", " ", t)
     # Currency words never change the numeric value.
     t = re.sub(r"\btaka\b|\bbdt\b|\btk\b", " ", t)
-    # "not counting this one" / "excluding the current event" -> removed.
-    t = re.sub(r",?\s*(?:not\s+counting|excluding|without\s+counting)\s+(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s*,?", " ", t)
+    # "not counting this one" / "excluding the current event" / "this one does not count" -> excthis marker
+    # (kept, not dropped: it must be checked against the keyword that gets chosen).
+    t = re.sub(r",?\s*(?:not\s+(?:counting|including)|excluding|without\s+(?:counting|including))\s+(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s*,?", " excthis ", t)
+    t = re.sub(r",?\s*(?:this|the\s+current)(?:\s+(?:one|transfer|payment|event|cash-out))?\s+(?:does\s+not|doesn't|is\s+not|isn't)\s+(?:count|counted|included)\s*,?", " excthis ", t)
     # Combined nouns become single tokens the atom resolver knows.
     t = re.sub(r"transfers?\s+(?:and|or)\s+(?:mfs\s+)?cash-outs?", " transfers_cashouts ", t)
     t = re.sub(r"(?:transfers?\s+(?:and|or)\s+logins?|logins?\s+(?:and|or)\s+transfers?)", " transfers_logins ", t)
@@ -463,6 +466,9 @@ def _resolve_core(a, ctx):
     a = re.sub(r"\s+", " ", a).strip()
     # Inclusion markers: "counting this one" changes which event set is summed.
     inc = has(a, r"\bincthis\b", r"including\s+(?:this|the\s+current)", r"counting\s+(?:this|the\s+current)", r"this\s+one\s+included", r"this\s+(?:one\s+)?also\s+counts", r"\binclusive\b")
+    exc = has(a, r"\bexcthis\b")
+    # Remembered for the post-check in resolve_atom (window + inclusion must match the keyword exactly).
+    ctx["_win"] = (W, inc and not exc, exc)
     # Device-scoped phrasing ("from the same device").
     same_dev = has(a, r"same\s+device|this\s+device|that\s+device|the\s+device|from\s+a\s+device|one\s+device")
     cnt_word = has(a, r"\bnumber\s+of\b", r"\bcount\b", r"\bhow\s+many\b", r"or\s+more\b", r"at\s+least", r"more\s+than", r"less\s+than", r"or\s+less", r"no\s+more\s+than")
@@ -558,9 +564,11 @@ def _resolve_core(a, ctx):
     if has(a, r"different\s+(?:mfs\s+)?agents", r"distinct\s+agents"):
         return numeric_leaf("f.agents_90m", a) if W == 90 else numeric_leaf("x.undefined", a)
     if has(a, r"different\s+(?:accounts|senders|customers)", r"distinct\s+(?:accounts|senders)", r"number\s+of\s+(?:accounts|senders)") and has(a, r"payee|same\s+account|beneficiary|sent\s+money|sending|received"):
-        if W == 30 and inc:
+        # Only inclusive keywords exist at 30 and 15 minutes (the post-check rejects an explicit "not counting");
+        # at 60 minutes both variants exist, so the wording decides (unstated -> the exclusive one).
+        if W == 30:
             return numeric_leaf("f.cp_senders_30m", a)
-        if W == 15 and inc:
+        if W == 15:
             return numeric_leaf("f.senders_15m", a)
         if W == 60 and inc:
             return numeric_leaf("f.senders_to_cp_60m", a)
@@ -815,6 +823,31 @@ def _resolve_core(a, ctx):
     raise Fail("unrecognised atom: " + a)
 
 
+def resolve_atom(a, ctx):
+    """Resolve one atom, then verify the chosen window feature matches what the sentence asked for.
+
+    A feature keyword is a fixed (family, key, window, current-event-inclusion) combination.  If the
+    sentence states a different window, or explicitly includes/excludes the current event contrary to the
+    keyword's definition, no keyword exists for what was asked: the atom becomes an undefined fact
+    (reads as missing) instead of silently using a nearby feature.
+    """
+    ctx["_win"] = (None, False, False)
+    lf = _resolve_atom_inner(a, ctx)
+    W, inc, exc = ctx.get("_win", (None, False, False))
+    spec = FEATS.get(lf.get("fact")) if isinstance(lf, dict) else None
+    if spec and spec["w"] is not None:
+        # grouping key: an explicit "the same card / account / customer / device / payee" must be the keyword's own key
+        said = {KEYWORDS[x or y] for x, y in re.findall(r"\bsame\s+(card|account|customer|device|payee)\b|\bthis\s+(card|account|device)\b", a)}
+        wrong_key = bool(said) and spec["key"] not in said
+        if (W is not None and W != spec["w"]) or (inc and not spec["inc"]) or (exc and spec["inc"]) or wrong_key:
+            lf = dict(lf, fact="x.undefined")
+    return lf
+
+
+# what each "same ..." noun means as a grouping key in the feature table (features.FEATS[...]["key"])
+KEYWORDS = {"card": "card", "account": "acct", "customer": "cust", "device": "dev", "payee": "cp"}
+
+
 def parse_condition(text, salvage=False, report=None):
     """Parse a full rule text into a condition tree.
 
@@ -845,7 +878,7 @@ TYPED = re.compile(r"(is\s+not\s+equal\s+to|is\s+something\s+other\s+than|is\s+e
 TYPED_BOOL = re.compile(r"(is\s+not\s+equal\s+to|is\s+something\s+other\s+than|equals|is\s+equal\s+to)\s+(true|false|null)\b")
 
 
-def resolve_atom(a, ctx):
+def _resolve_atom_inner(a, ctx):
     """Resolve a typed-literal atom, then fall back to the keyword cascade.
 
     The typed forms ("... equals the number 1", '... is the string "5000"')

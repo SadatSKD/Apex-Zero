@@ -186,6 +186,10 @@ def _numfix(v):
     return v
 
 
+from features import FEATS as _FEATS  # noqa: E402
+_FILTER_CONSTANTS = {"big": 10000, "small": 100}
+
+
 def _values(c, ints, strs):
     """Collect every numeric/string value mentioned by a condition tree.
 
@@ -213,6 +217,11 @@ def _values(c, ints, strs):
         # Digits in the keyword (window sizes such as 15/30/60/90).
         for m in re.finditer(r"\d+", c["fact"]):
             ints.add(int(m.group(0)))
+        # Thresholds built into a keyword's definition (f.dev_big_60m: amount >= 10000, f.small_card_10m: <= 100)
+        # are spoken in the rule but are not values of the condition.
+        spec = _FEATS.get(c["fact"])
+        if spec and spec.get("filt") in _FILTER_CONSTANTS:
+            ints.add(_FILTER_CONSTANTS[spec["filt"]])
 
 
 def lint(text, cond):
