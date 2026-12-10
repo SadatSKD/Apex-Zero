@@ -497,8 +497,8 @@ def _resolve_core(a, ctx):
         return numeric_leaf("txn.hour", a)
 
     # --- customer profile
-    if has(a, r"age\s+band", r"\baged\b") and not has(a, r"account\s+age"):
-        m = re.search(r"(?:aged|age\s+band(?:\s+is)?)\s+(\d+)\s*-\s*(\d+)", a)
+    if has(a, r"age\s+band", r"\baged\b", r"\bage\b") and not has(a, r"account\s+age", r"account\s+(?:is|was)"):
+        m = re.search(r"(?:aged|age\s+band(?:\s+is)?|age\s+is|age\s+of)\s+(\d+)\s*(?:-|to)\s*(\d+)", a)
         if m:
             return leaf("event.customer.age_band", "eq", f"{m.group(1)}-{m.group(2)}")
         if has(a, r"\b60\s+or\s+more", r"60\+", r"\b60\s+or\s+over", r"\b60\s+and\s+(?:above|over)"):
@@ -509,7 +509,7 @@ def _resolve_core(a, ctx):
         raise Fail("age band")
     if has(a, r"account\s+(?:is|was|has\s+been)?\s*(?:opened|open)", r"account\s+age", r"opened\s+\d+", r"account\s+(?:is|was)\s+\d+", r"account\s+is\s+(?:newer|older)"):
         return numeric_leaf("event.customer.account_age_days", a)
-    if has(a, r"last\s+active", r"inactive", r"was\s+last\s+active"):
+    if has(a, r"last\s+active", r"inactive", r"was\s+last\s+active", r"\bactive\b", r"dormant\s+for", r"no\s+activity"):
         return numeric_leaf("event.customer.last_active_days", a)
     if has(a, r"average\s+monthly"):
         return numeric_leaf("event.customer.avg_monthly_out", a)
