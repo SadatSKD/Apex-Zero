@@ -61,11 +61,11 @@ async def decide(request):
     except VErr as e:
         # Business/validation errors carry their own HTTP status + error code.
         return JSONResponse({"error": e.code}, status_code=e.status)
-    except Exception as e:  # last resort: never crash the request
-        # Log the real failure but keep the delivery contract: a 200 ACK stops
-        # the sender from retrying forever because of a server-side bug.
-        print("[app] unhandled", repr(e), file=sys.stderr, flush=True)
-        return JSONResponse(dict(core.ACK), status_code=200)
+    except Exception as e:  # last resort: an honest error, never a fabricated ACK
+        import traceback
+        print("[app] unhandled " + json.dumps({"error": type(e).__name__, "message": str(e)[:300],
+                                              "trace": traceback.format_exc()[-1500:]}), file=sys.stderr, flush=True)
+        return JSONResponse({"error": "INTERNAL_ERROR"}, status_code=500)
 
 
 # Route table kept explicit so the public API surface is obvious at a glance.

@@ -148,6 +148,29 @@ async def handle(obj):
 
 
 # ------------------------------------------------------------------ ordering
+def jlog(event, **kw):
+    """One structured (JSON) log line on stderr, easy to grep in the hosting logs."""
+    print("[core] " + json.dumps({"event": event, **kw}, default=str, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
+def snapshot(s):
+    """Capture everything one event may change, so a failed event can be undone completely."""
+    return {"balances": dict(s.balances), "holds": dict(s.holds), "open": {k: h.open for k, h in s.holds.items()},
+            "frozen": set(s.frozen), "fraud": set(s.fraud_payees), "used": dict(s.hold_used),
+            "hist": len(s.history), "recs": dict(s.recs), "ruleset": s.ruleset}
+
+
+def restore(s, snap):
+    """Undo every state change made since snapshot()."""
+    s.balances, s.holds = snap["balances"], snap["holds"]
+    for k, h in s.holds.items():
+        h.open = snap["open"][k]
+    s.frozen, s.fraud_payees, s.hold_used = snap["frozen"], snap["fraud"], snap["used"]
+    del s.history[snap["hist"]:]
+    s.recs = snap["recs"]
+    s.ruleset = snap["ruleset"]
+
+
 def kick(s):
     """Ensure exactly one drain task is running for a session."""
     if s.task is None or s.task.done():
@@ -166,16 +189,23 @@ async def drain(s):
             # Consume the contiguous run starting at next_expected.
             while s.next_expected in s.buffer:
                 ent = s.buffer[s.next_expected]
+                seq = s.next_expected
+                snap = snapshot(s)
                 try:
                     resp = await process(s, ent)
-                except Exception as e:  # never leave a request hanging
-                    # A bug inside processing must not deadlock the session:
-                    # log it and answer with a generic ACK.
-                    log("process error", repr(e))
+                except Exception as e:
+                    # Internal failure: undo any partial change, do NOT store a response and do NOT
+                    # consume the seq (a fabricated ACK would be replayed forever and hide the bug).
+                    restore(s, snap)
                     import traceback
-                    traceback.print_exc()
-                    resp = (200, dict(ACK))
-                seq = s.next_expected
+                    jlog("processing_failed", session_id=s.sid, seq=seq, type=ent.info.get("type"),
+                         error=type(e).__name__, message=str(e)[:300], trace=traceback.format_exc()[-1500:])
+                    del s.buffer[seq]
+                    err = (500, {"error": "INTERNAL_ERROR"})
+                    for f in ent.futs:
+                        if not f.done():
+                            f.set_result(err)
+                    break
                 # Store the response/hash for idempotent replays.
                 s.responses[seq] = resp
                 s.hashes[seq] = ent.h
@@ -241,15 +271,21 @@ async def process(s, ent):
     # Compact history record (also used by window features later).
     rec = build_rec(ev, seq, info["ts"], info["date"], info["hour"])
     if typ == "SESSION_START":
-        # Compile the initial ruleset (parser first, LLM fallback).
-        s.ruleset = await compiler.compile_ruleset(ev["config"]["rules"])
+        try:
+            s.ruleset = await compiler.compile_ruleset(ev["config"]["rules"])
+        except Exception as e:
+            # Rule Language 1.8: the night exists, without rules (the default applies); answer 422.
+            jlog("compile_failed", session_id=s.sid, seq=seq, type=typ, error=type(e).__name__, message=str(e)[:300])
+            s.ruleset = Ruleset()
+            return 422, {"error": "COMPILATION_FAILED"}
         return 200, dict(ACK)
     if typ == "RULES_UPDATE":
         try:
             s.ruleset = await compiler.compile_ruleset(ev["rules"])
         except Exception as e:
-            # A bad update must not destroy the previous working ruleset.
-            log("rules update failed, keeping previous", repr(e))
+            # The previous ruleset stays in force; the event still takes its seq and replays the same 422.
+            jlog("compile_failed", session_id=s.sid, seq=seq, type=typ, error=type(e).__name__, message=str(e)[:300])
+            return 422, {"error": "COMPILATION_FAILED"}
         return 200, dict(ACK)
     if typ in MONEY:
         # Money events produce a real decision and mutate the ledger.
@@ -295,54 +331,64 @@ def _resp(decision, reasons, matched, actions, bal, facts, expl):
 
 
 def money(s, ev, rec, seq):
-    """Run the full money pipeline for one incoming/outgoing event."""
+    """Run the full money pipeline for one incoming/outgoing event.
+
+    Two phases so a failure can never leave half-applied money: everything that can fail (rule
+    evaluation, building the response) happens first and touches no state; the session is changed
+    only in the commit block at the end, which is plain dict/set assignments.
+    """
     typ = ev["type"]
     acct = ev["account_id"]
     amt = ev["amount"]
     bal = s.balances[acct]
-    # Credits are auto-approved and cannot be declined by rules.
+    # ---------------- phase 1: decide (read-only)
+    new_bal = {}            # account -> balance after this event
+    hold_key = None         # (date, hour) bucket whose capacity this HOLD uses
+    new_hold = None
+    freeze = False
     if typ in MONEY_IN:
-        s.balances[acct] = bal + amt
-        return _resp("APPROVE", ["NONE"], [], [], s.balances[acct], {},
-                     f"Incoming {typ} of {amt} credited.")
-    # Outgoing events: hard system checks before user rules.
-    if acct in s.frozen:
-        return _resp("DECLINE", ["ACCOUNT_FROZEN"], [], [], bal, {},
-                     "Declined: the source account is frozen.")
-    if bal < amt:
-        return _resp("DECLINE", ["INSUFFICIENT_FUNDS"], [], [], bal, {},
+        # Credits are auto-approved and cannot be declined by rules.
+        new_bal[acct] = bal + amt
+        resp = _resp("APPROVE", ["NONE"], [], [], new_bal[acct], {}, f"Incoming {typ} of {amt} credited.")
+    elif acct in s.frozen:
+        resp = _resp("DECLINE", ["ACCOUNT_FROZEN"], [], [], bal, {}, "Declined: the source account is frozen.")
+    elif bal < amt:
+        resp = _resp("DECLINE", ["INSUFFICIENT_FUNDS"], [], [], bal, {},
                      f"Declined: available balance {bal} is lower than {amt}.")
-    # Evaluate the compiled ruleset against this event.
-    res = engine.run(s.ruleset, s, ev, rec, bal)
-    decision, reasons = res["decision"], res["reasons"]
-    if decision == "HOLD":
-        # Per-hour hold capacity: once exhausted the event is approved instead.
-        hk = (rec["date"], rec["hour"])
-        if s.hold_used.get(hk, 0) >= s.hold_cap:
-            decision, reasons = "APPROVE", ["HOLD_CAPACITY_EXCEEDED"]
-        else:
-            s.hold_used[hk] = s.hold_used.get(hk, 0) + 1
-    actions = []
-    if decision == "DECLINE" and res["freeze"]:
-        # Freeze action is emitted once and blocks future outgoing payments.
-        actions = [{"type": "FREEZE", "account_id": acct}]
-        s.frozen.add(acct)
-    if decision == "APPROVE":
-        # Debit the source; internal transfers credit the destination too.
-        s.balances[acct] = bal - amt
-        if typ == "TRANSFER" and ev["rail"] == "INTERNAL":
+    else:
+        res = engine.run(s.ruleset, s, ev, rec, bal)
+        decision, reasons = res["decision"], res["reasons"]
+        if decision == "HOLD":
+            hk = (rec["date"], rec["hour"])
+            if s.hold_used.get(hk, 0) >= s.hold_cap:
+                # Per-hour capacity exhausted: the HOLD becomes an APPROVE.
+                decision, reasons = "APPROVE", ["HOLD_CAPACITY_EXCEEDED"]
+            else:
+                hold_key = hk
+        actions = []
+        if decision == "DECLINE" and res["freeze"]:
+            actions = [{"type": "FREEZE", "account_id": acct}]
+            freeze = True
+        if decision in ("APPROVE", "HOLD"):
+            new_bal[acct] = bal - amt
+        if decision == "APPROVE" and typ == "TRANSFER" and ev["rail"] == "INTERNAL":
             cp = ev["counterparty"]["account_id"]
             if cp in s.balances:
-                s.balances[cp] += amt
-    elif decision == "HOLD":
-        # Hold also debits now; the money is refunded/released on verdict.
-        s.balances[acct] = bal - amt
-        cp = ev["counterparty"]["account_id"] if typ == "TRANSFER" else None
-        rail = ev.get("rail") if typ == "TRANSFER" else None
-        s.holds[seq] = Hold(acct, amt, rail, cp)
+                new_bal[cp] = new_bal.get(cp, s.balances[cp]) + amt
+        if decision == "HOLD":
+            new_hold = Hold(acct, amt, ev.get("rail") if typ == "TRANSFER" else None,
+                            ev["counterparty"]["account_id"] if typ == "TRANSFER" else None)
+        facts = res["facts"]
+        expl = (f"{decision} by {','.join(res['matched']) or 'default/system'} ({','.join(reasons)}); "
+                f"facts: " + ", ".join(f"{k}={v}" for k, v in facts.items()) + ".")
+        resp = _resp(decision, reasons, res["matched"], actions, new_bal.get(acct, bal), facts, expl)
+    # ---------------- phase 2: commit (cannot fail in practice)
+    s.balances.update(new_bal)
+    if hold_key is not None:
+        s.hold_used[hold_key] = s.hold_used.get(hold_key, 0) + 1
+    if freeze:
+        s.frozen.add(acct)
+    if new_hold is not None:
+        s.holds[seq] = new_hold
         rec["decision"] = "HOLD"
-    facts = res["facts"]
-    # Human-readable trace of the decision, matched rules, and fact values.
-    expl = (f"{decision} by {','.join(res['matched']) or 'default/system'} ({','.join(reasons)}); "
-            f"facts: " + ", ".join(f"{k}={v}" for k, v in facts.items()) + ".")
-    return _resp(decision, reasons, res["matched"], actions, s.balances[acct], facts, expl)
+    return resp
