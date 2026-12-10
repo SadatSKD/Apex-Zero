@@ -251,3 +251,56 @@ async def test_rules_update_sees_history(client):
     assert r[1]["decision"] == "ACK"
     st, b = await post(client, xfer("u", 6, 7, 100))
     assert b["decision"] == "APPROVE" and b["matched_rules"] == []
+
+
+# ------------------------------------------------------------ feature semantics
+def mk(sid, facts):
+    return [rule("R", {"all": [L(f, "gte", -10**9) for f in facts]}, decision="APPROVE")]
+
+
+@pytest.mark.asyncio
+async def test_window_boundaries_and_floor(client):
+    await post(client, start("w"))
+    set_rules("w", mk("w", ["f.out_count_10m", "f.mins_since_out", "f.out_sum_15m", "f.mins_since_sim_swap"]))
+    await post(client, xfer("w", 2, 0, 100))                       # t=0
+    await post(client, ev("w", 3, "SIM_SWAP", 1, customer=CUST))   # t=1:00
+    e = xfer("w", 4, 10, 50)                                       # t=10:00 -> first transfer exactly 10 min before
+    st, b = await post(client, e)
+    assert b["facts"]["f.out_count_10m"] == 1 and b["facts"]["f.mins_since_out"] == 10
+    assert b["facts"]["f.mins_since_sim_swap"] == 9
+    e = xfer("w", 5, 10, 50); e["ts"] = ts(10, 1)                  # 10:01 -> first at 0:00 now outside, second (10:00) inside
+    e["received_at"] = e["ts"]
+    st, b = await post(client, e)
+    assert b["facts"]["f.out_count_10m"] == 1 and b["facts"]["f.mins_since_out"] == 0
+    assert b["facts"]["f.out_sum_15m"] == 150
+
+
+@pytest.mark.asyncio
+async def test_inclusive_features_and_distinct(client):
+    await post(client, start("d", balances=(("A-1", 10**6), ("A-2", 10**6), ("A-3", 10**6))))
+    set_rules("d", mk("d", ["f.cp_senders_30m", "f.payers_60m", "f.senders_to_cp_60m", "f.senders_15m", "f.out_sum_30m_inc"]))
+    await post(client, xfer("d", 2, 1, 100, acct="A-1", cp="X-9", cust=CUST))
+    await post(client, xfer("d", 3, 2, 100, acct="A-2", cp="X-9", cust=CUST2))
+    st, b = await post(client, xfer("d", 4, 3, 100, acct="A-3", cp="X-9", cust=dict(CUST, id="C-3")))
+    f = b["facts"]
+    assert f["f.cp_senders_30m"] == 3 and f["f.senders_to_cp_60m"] == 3 and f["f.senders_15m"] == 3
+    assert f["f.payers_60m"] == 2 and f["f.out_sum_30m_inc"] == 100   # only this account's own: this one counts
+    st, b = await post(client, xfer("d", 5, 4, 100, acct="A-1", cp="X-9", cust=CUST))
+    assert b["facts"]["f.out_sum_30m_inc"] == 200 and b["facts"]["f.cp_senders_30m"] == 3
+
+
+@pytest.mark.asyncio
+async def test_missing_vs_zero_and_days(client):
+    await post(client, start("m"))
+    set_rules("m", [rule("R", {"all": [L("f.card_30m", "is_missing"), L("f.tr_max_60m", "is_missing"),
+                                       L("counterparty.first_seen_days", "gte", 0),
+                                       L("counterparty.mins_since_beneficiary_add", "is_missing")]}, decision="HOLD")])
+    await post(client, ev("m", 2, "BENEFICIARY_ADD", 1, customer=CUST, beneficiary={"account_id": "X-1", "bank": "B", "name": "N"}))
+    e = xfer("m", 3, 100, 100, cp="X-9", first_seen="2026-12-10")
+    e["ts"] = "2026-12-11T00:10:00+06:00"; e["received_at"] = e["ts"]
+    st, b = await post(client, e)
+    assert b["decision"] == "HOLD", b
+    f = b["facts"]
+    assert f["f.card_30m"] is None and f["f.tr_max_60m"] is None            # missing, not 0
+    assert f["counterparty.first_seen_days"] == 1                            # calendar days, across midnight
+    assert f["counterparty.mins_since_beneficiary_add"] is None              # beneficiary X-1 != payee X-9

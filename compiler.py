@@ -251,39 +251,36 @@ async def compile_rule(rule, deadline):
     text = rule["text"]
     key = hashlib.sha256(text.encode("utf-8")).hexdigest()
     then, stop = parse_outcome(text)
+    out = lambda cond: {"id": rule["id"], "priority": rule["priority"], "when": cond, "then": then, "stop": stop}
+    # 1) deterministic parser (instant, no cache needed)
+    try:
+        cond = norm_cond(PS.parse_condition(text))
+        perrs = lint(text, cond)
+        if not perrs:
+            return out(cond)
+        log("parser lint failed", perrs)
+    except PS.Fail as e:
+        log("parser could not read:", str(e)[:100])
+    except Exception as e:
+        log("parser error", repr(e)[:100])
+    # 2) cached / fresh LLM translation
     cond = _cache.get(key)
     if cond is None:
-        try:
-            cond = PS.parse_condition(text)
-            cond = norm_cond(cond)
-            perrs = lint(text, cond)
-            if perrs:
-                log("parser lint failed", perrs)
-                cond = None
-        except PS.Fail as e:
-            log("parser fallback to LLM:", str(e)[:100])
-            cond = None
-        except Exception as e:
-            log("parser error", repr(e)[:100])
-            cond = None
-        if cond is None:
-            cond = await llm_condition(text, deadline)
-        if cond is None:
-            try:
-                rep = []
-                cond = norm_cond(PS.parse_condition(text, salvage=True, report=rep))
-                log("SALVAGED rule with unreadable clauses:", rep)
-                return {"id": rule["id"], "priority": rule["priority"], "when": cond, "then": then, "stop": stop}
-            except Exception as e:
-                log("salvage failed", repr(e)[:100])
-                cond = None
+        cond = await llm_condition(text, deadline)
         if cond is not None:
             _cache[key] = cond
             save_cache()
-    if cond is None:
-        log("could not compile rule", rule["id"])
+    if cond is not None:
+        return out(cond)
+    # 3) salvage: readable clauses kept, unreadable ones behave like undefined facts
+    try:
+        rep = []
+        cond = norm_cond(PS.parse_condition(text, salvage=True, report=rep))
+        log("SALVAGED rule", rule["id"], "unreadable clauses:", rep)
+        return out(cond)
+    except Exception as e:
+        log("could not compile rule", rule["id"], repr(e)[:100])
         return None
-    return {"id": rule["id"], "priority": rule["priority"], "when": cond, "then": then, "stop": stop}
 
 
 async def compile_ruleset(rs):
